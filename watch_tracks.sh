@@ -48,15 +48,20 @@ get_token() {
   fi
 }
 
-# notify "<subject>" "<message>": email NOTIFY_EMAIL (comma-separated) through the Pacific API mailer.
-# Does nothing if NOTIFY_EMAIL is unset or there is no token. Never stops the watcher if it fails.
+# notify "<subject>" "<message>": email NOTIFY_EMAIL (comma-separated).
+# First the same route forecast_watchdog.py uses (SendGrid, then the SPC relay: see notify_email.py), which
+# does not depend on the Pacific API, so an upload failure can still be reported when the API is the problem.
+# Only if both fail, the Pacific API's own mailer. Does nothing if NOTIFY_EMAIL is unset; never stops the watcher.
 notify() {
   [ -n "${NOTIFY_EMAIL:-}" ] || return 0
   [ "$DRY" = 1 ] && return 0
-  local tok; tok="$(get_token)"; [ -n "$tok" ] || return 0
+  local result
+  if result="$(python3 -I "$(dirname "$0")/notify_email.py" "$1" "$2" 2>&1)"; then log "  $result"; return 0; fi
+  log "  $result; trying the Pacific API mailer"
+  local tok; tok="$(get_token)"; [ -n "$tok" ] || { log "  no token for the API mailer either: email not sent"; return 0; }
   local body; body=$(python3 -I -c 'import json,sys; print(json.dumps({"recipients": [a.strip() for a in sys.argv[1].split(",") if a.strip()], "subject": sys.argv[2], "message": sys.argv[3]}))' "$NOTIFY_EMAIL" "$1" "$2")
   local code; code=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Token $tok" -H "Content-Type: application/json" -d "$body" "$P/mailer/send/")
-  log "  email '$1': HTTP $code"
+  log "  email '$1' via the API mailer: HTTP $code"
 }
 
 # new tracks, oldest first: "<id> <cyclone_name> <issued_time>"

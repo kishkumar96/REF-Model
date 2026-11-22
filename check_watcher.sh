@@ -53,6 +53,16 @@ if [ -n "${PARTNER_USERNAME:-}" ] && [ -n "${PARTNER_PASSWORD:-}" ]; then
   r=$(curl -s -m 30 -X POST "${P%/v1}/api-token-auth/" --data-urlencode "username=$PARTNER_USERNAME" --data-urlencode "password=$PARTNER_PASSWORD" | cut -c1-9)
   [ "$r" = '{"token":' ] && ok "login to the Pacific API works" || warn "login to the Pacific API FAILED (password changed?)"
 else warn "no PARTNER_USERNAME/PARTNER_PASSWORD in .env (a token alone expires in 2 days)"; fi
-[ -n "${NOTIFY_EMAIL:-}" ] && ok "email notifications on" || echo "  note  NOTIFY_EMAIL not set: no emails"
+if [ -n "${NOTIFY_EMAIL:-}" ]; then
+  ok "email notifications on (to $NOTIFY_EMAIL)"
+  if [ -n "${SENDGRID_CREDENTIALS_FILE:-}" ]; then
+    [ -r "$SENDGRID_CREDENTIALS_FILE" ] && ok "SendGrid credentials file readable (the watchdog's route)" \
+      || warn "SENDGRID_CREDENTIALS_FILE is set but not readable: mail will use the plain relay"
+  else
+    echo "  note  SENDGRID_CREDENTIALS_FILE not set: mail uses the plain SPC relay (mail.spc.int), as the watchdog's fallback does"
+  fi
+else
+  echo "  note  NOTIFY_EMAIL not set: no emails"
+fi
 [ "${CREATE_EVENTS:-0}" = 1 ] && ok "CREATE_EVENTS=1 (events are created for new countries)" || warn "CREATE_EVENTS is not 1: a new country's event will not be created automatically"
 echo; [ $bad = 0 ] && echo "Watcher looks healthy." || echo "Something needs attention (see WARN above)."
