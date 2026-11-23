@@ -64,5 +64,6 @@ if [ -n "${NOTIFY_EMAIL:-}" ]; then
 else
   echo "  note  NOTIFY_EMAIL not set: no emails"
 fi
+[ -n "${TEAMS_WEBHOOK_URL:-}" ] && ok "Teams notifications on" || echo "  note  TEAMS_WEBHOOK_URL not set: no Teams posts"
 [ "${CREATE_EVENTS:-0}" = 1 ] && ok "CREATE_EVENTS=1 (events are created for new countries)" || warn "CREATE_EVENTS is not 1: a new country's event will not be created automatically"
 echo; [ $bad = 0 ] && echo "Watcher looks healthy." || echo "Something needs attention (see WARN above)."

@@ -10,14 +10,19 @@ Settings (environment, normally from .env):
                               place: the key is never copied into this repo, .env or a log)
   SMTP_HOST / SMTP_PORT / ALERT_FROM   the unauthenticated relay used if SendGrid is not configured or
                               fails (defaults mail.spc.int, 25, opm@spc.int)
+  TEAMS_WEBHOOK_URL           optional: also post to Teams (a Workflows "webhook alerts" URL). The URL is a
+                              secret: it is never printed or logged here.
 
-Order: SendGrid (authenticated, TLS required) first, then the relay.
+Order: SendGrid (authenticated, TLS required) first, then the relay. Teams is posted in addition, not instead.
 """
 import os
 import re
 import smtplib
 import socket
+import json
 import sys
+import urllib.error
+import urllib.request
 from email.message import EmailMessage
 from email.utils import formataddr
 
@@ -99,13 +104,47 @@ def send(subject, body, env=None, smtp_factory=smtplib.SMTP):
         return False, (failure + "; " if failure else "") + f"relay {host} failed ({type(exc).__name__})"
 
 
+def send_teams(subject, body, env=None, opener=urllib.request.urlopen):
+    """Post to Teams if TEAMS_WEBHOOK_URL is set. Returns (sent, how-or-why); never raises, never returns the URL."""
+    env = os.environ if env is None else env
+    url = env.get("TEAMS_WEBHOOK_URL", "").strip()
+    if not url:
+        return False, "TEAMS_WEBHOOK_URL is not set"
+    if not url.startswith("https://"):
+        return False, "TEAMS_WEBHOOK_URL must start with https://"
+    card = {"type": "message", "attachments": [{
+        "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
+        "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard", "version": "1.4",
+                    "body": [{"type": "TextBlock", "text": f"[REF pipeline] {subject}", "weight": "Bolder",
+                              "size": "Medium", "wrap": True},
+                             {"type": "TextBlock", "text": body.replace("\n", "\n\n")[:20000], "wrap": True}]}}]}
+    req = urllib.request.Request(url, data=json.dumps(card).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with opener(req, timeout=30) as resp:
+            status = resp.status
+    except (urllib.error.URLError, OSError) as exc:
+        return False, f"Teams failed ({getattr(exc, 'code', None) or type(exc).__name__})"   # exc text can echo the URL
+    return (200 <= status < 300), f"Teams (HTTP {status})"
+
+
 def main(argv):
     if len(argv) != 3:
         print(__doc__)
         return 2
-    sent, how = send(argv[1], argv[2])
-    print(f"email '{argv[1]}': {'sent via ' if sent else 'NOT sent: '}{how}")
-    return 0 if sent else 1
+    delivered = False
+    if recipients(os.environ):
+        sent, how = send(argv[1], argv[2])
+        print(f"email '{argv[1]}': {'sent via ' if sent else 'NOT sent: '}{how}")
+        delivered = delivered or sent
+    if os.environ.get("TEAMS_WEBHOOK_URL", "").strip():
+        sent, how = send_teams(argv[1], argv[2])
+        print(f"teams '{argv[1]}': {'sent via ' if sent else 'NOT sent: '}{how}")
+        delivered = delivered or sent
+    if not delivered and not recipients(os.environ) and not os.environ.get("TEAMS_WEBHOOK_URL", "").strip():
+        print("NOT sent: neither NOTIFY_EMAIL nor TEAMS_WEBHOOK_URL is set")
+    return 0 if delivered else 1
 
 
 if __name__ == "__main__":

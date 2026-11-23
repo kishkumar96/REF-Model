@@ -2,11 +2,13 @@
 
   python3 -m unittest discover -s tests -v
 """
+import json
 import os
 import smtplib
 import sys
 import tempfile
 import unittest
+import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import notify_email  # noqa: E402
@@ -105,6 +107,67 @@ class NotifyEmailTests(unittest.TestCase):
         env = dict(self.env, SENDGRID_CREDENTIALS_FILE=os.path.join(self.tmp.name, "nope"))
         sent, how = self.send(env)
         self.assertEqual((sent, how), (True, "relay mail.spc.int"))
+
+
+TEAMS_URL = "https://example.invalid/workflows/abc/triggers/manual/paths/invoke?sig=NOT-A-REAL-SIG"
+
+
+class FakeResponse:
+    def __init__(self, status): self.status = status
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+class FakeOpener:
+    """Stands in for urllib.request.urlopen: records the request, answers `status` or raises `error`."""
+    def __init__(self, status=202, error=None): self.status, self.error, self.requests = status, error, []
+    def __call__(self, req, timeout=0):
+        self.requests.append(req)
+        if self.error: raise self.error
+        return FakeResponse(self.status)
+
+
+class NotifyTeamsTests(unittest.TestCase):
+    ENV = {"TEAMS_WEBHOOK_URL": TEAMS_URL}
+
+    def test_posts_an_adaptive_card_with_the_subject_and_body(self):
+        op = FakeOpener()
+        sent, how = notify_email.send_teams("Upload failed", "line1\nline2", self.ENV, op)
+        self.assertEqual((sent, how), (True, "Teams (HTTP 202)"))
+        req = op.requests[0]
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.get_header("Content-type"), "application/json")
+        card = json.loads(req.data)["attachments"][0]["content"]
+        self.assertEqual((card["type"], card["version"]), ("AdaptiveCard", "1.4"))
+        self.assertEqual(card["body"][0]["text"], "[REF pipeline] Upload failed")
+        self.assertEqual(card["body"][1]["text"], "line1\n\nline2")
+
+    def test_does_nothing_when_no_url_is_set(self):
+        op = FakeOpener()
+        self.assertEqual(notify_email.send_teams("s", "b", {}, op), (False, "TEAMS_WEBHOOK_URL is not set"))
+        self.assertEqual(op.requests, [])
+
+    def test_refuses_a_url_that_is_not_https(self):
+        op = FakeOpener()
+        sent, _ = notify_email.send_teams("s", "b", {"TEAMS_WEBHOOK_URL": "http://example.invalid/x"}, op)
+        self.assertFalse(sent)
+        self.assertEqual(op.requests, [])
+
+    def test_a_failure_is_reported_without_raising_and_without_the_url(self):
+        for err in (urllib.error.URLError(f"cannot reach {TEAMS_URL}"),
+                    urllib.error.HTTPError(TEAMS_URL, 403, "no", {}, None), OSError(TEAMS_URL)):
+            sent, how = notify_email.send_teams("s", "b", self.ENV, FakeOpener(error=err))
+            self.assertFalse(sent)
+            self.assertNotIn("NOT-A-REAL-SIG", how)
+            self.assertNotIn("example.invalid", how)
+
+    def test_a_non_2xx_answer_counts_as_not_sent(self):
+        sent, how = notify_email.send_teams("s", "b", self.ENV, FakeOpener(status=500))
+        self.assertEqual((sent, how), (False, "Teams (HTTP 500)"))
+
+    def test_the_url_is_never_in_the_result_of_a_good_post(self):
+        _, how = notify_email.send_teams("s", "b", self.ENV, FakeOpener())
+        self.assertNotIn("NOT-A-REAL-SIG", how)
 
 
 if __name__ == "__main__":
