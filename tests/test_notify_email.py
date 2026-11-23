@@ -8,6 +8,7 @@ import smtplib
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -168,6 +169,49 @@ class NotifyTeamsTests(unittest.TestCase):
     def test_the_url_is_never_in_the_result_of_a_good_post(self):
         _, how = notify_email.send_teams("s", "b", self.ENV, FakeOpener())
         self.assertNotIn("NOT-A-REAL-SIG", how)
+
+
+class MainRoutingTests(unittest.TestCase):
+    """The command line the watcher calls: email gets the full body, Teams gets the short chat text."""
+    ENV = {"NOTIFY_EMAIL": "a@example.org", "TEAMS_WEBHOOK_URL": TEAMS_URL}
+
+    def run_main(self, argv, env=None):
+        with unittest.mock.patch.dict(os.environ, env or self.ENV, clear=True), \
+             unittest.mock.patch.object(notify_email, "send", return_value=(True, "SendGrid")) as mail, \
+             unittest.mock.patch.object(notify_email, "send_teams", return_value=(True, "Teams (HTTP 202)")) as teams, \
+             unittest.mock.patch("builtins.print"):
+            rc = notify_email.main(["notify_email.py"] + argv)
+        return rc, mail, teams
+
+    def test_email_gets_the_full_body_and_teams_the_chat_text_with_the_icon(self):
+        rc, mail, teams = self.run_main(["Upload failed", "full body with /server/path", "short chat text", "WARN"])
+        self.assertEqual(rc, 0)
+        mail.assert_called_once_with("Upload failed", "full body with /server/path")
+        teams.assert_called_once_with("Upload failed", "short chat text", icon="WARN")
+
+    def test_teams_falls_back_to_the_full_body_when_no_chat_text_is_given(self):
+        for argv in (["S", "full body"], ["S", "full body", "", ""]):
+            _, mail, teams = self.run_main(argv)
+            teams.assert_called_once_with("S", "full body", icon="")
+
+    def test_wrong_argument_count_prints_usage_and_sends_nothing(self):
+        for argv in ([], ["only subject"], ["a", "b", "c", "d", "e"]):
+            rc, mail, teams = self.run_main(argv)
+            self.assertEqual(rc, 2)
+            mail.assert_not_called()
+            teams.assert_not_called()
+
+    def test_teams_only_when_no_email_recipients(self):
+        rc, mail, teams = self.run_main(["S", "b", "chat"], env={"TEAMS_WEBHOOK_URL": TEAMS_URL})
+        self.assertEqual(rc, 0)
+        mail.assert_not_called()
+        teams.assert_called_once()
+
+    def test_the_icon_goes_in_front_of_the_title_on_the_card(self):
+        op = FakeOpener()
+        notify_email.send_teams("Upload failed", "b", {"TEAMS_WEBHOOK_URL": TEAMS_URL}, op, icon="X")
+        title = json.loads(op.requests[0].data)["attachments"][0]["content"]["body"][0]["text"]
+        self.assertEqual(title, "X [REF pipeline] Upload failed")
 
 
 if __name__ == "__main__":

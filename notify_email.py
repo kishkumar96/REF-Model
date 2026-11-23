@@ -2,7 +2,10 @@
 """Send one email for the REF watcher, the same way forecast_watchdog.py does, so a failed upload can still
 be reported when the Pacific Disaster API (which the old mailer route used) is the thing that is down.
 
-  notify_email.py "<subject>" "<body>"        exit 0 if sent, 1 if not (the reason is printed)
+  notify_email.py "<subject>" "<body>" ["<chat text>" ["<icon>"]]
+                                              exit 0 if sent, 1 if not (the reason is printed)
+  The email gets the full body. Teams gets <chat text> instead when given (a shorter message without
+  paths or log lines, since a chat has more readers) and <icon> in front of the title.
 
 Settings (environment, normally from .env):
   NOTIFY_EMAIL                comma-separated recipients; nothing is sent without it
@@ -104,7 +107,7 @@ def send(subject, body, env=None, smtp_factory=smtplib.SMTP):
         return False, (failure + "; " if failure else "") + f"relay {host} failed ({type(exc).__name__})"
 
 
-def send_teams(subject, body, env=None, opener=urllib.request.urlopen):
+def send_teams(subject, body, env=None, opener=urllib.request.urlopen, icon=""):
     """Post to Teams if TEAMS_WEBHOOK_URL is set. Returns (sent, how-or-why); never raises, never returns the URL."""
     env = os.environ if env is None else env
     url = env.get("TEAMS_WEBHOOK_URL", "").strip()
@@ -116,7 +119,7 @@ def send_teams(subject, body, env=None, opener=urllib.request.urlopen):
         "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
         "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
                     "type": "AdaptiveCard", "version": "1.4",
-                    "body": [{"type": "TextBlock", "text": f"[REF pipeline] {subject}", "weight": "Bolder",
+                    "body": [{"type": "TextBlock", "text": f"{icon + ' ' if icon else ''}[REF pipeline] {subject}", "weight": "Bolder",
                               "size": "Medium", "wrap": True},
                              {"type": "TextBlock", "text": body.replace("\n", "\n\n")[:20000], "wrap": True}]}}]}
     req = urllib.request.Request(url, data=json.dumps(card).encode(), method="POST",
@@ -130,17 +133,20 @@ def send_teams(subject, body, env=None, opener=urllib.request.urlopen):
 
 
 def main(argv):
-    if len(argv) != 3:
+    if not 3 <= len(argv) <= 5:
         print(__doc__)
         return 2
+    subject, body = argv[1], argv[2]
+    chat = (argv[3] if len(argv) > 3 else "") or body      # Teams text; the email always gets the full body
+    icon = argv[4] if len(argv) > 4 else ""
     delivered = False
     if recipients(os.environ):
-        sent, how = send(argv[1], argv[2])
-        print(f"email '{argv[1]}': {'sent via ' if sent else 'NOT sent: '}{how}")
+        sent, how = send(subject, body)
+        print(f"email '{subject}': {'sent via ' if sent else 'NOT sent: '}{how}")
         delivered = delivered or sent
     if os.environ.get("TEAMS_WEBHOOK_URL", "").strip():
-        sent, how = send_teams(argv[1], argv[2])
-        print(f"teams '{argv[1]}': {'sent via ' if sent else 'NOT sent: '}{how}")
+        sent, how = send_teams(subject, chat, icon=icon)
+        print(f"teams '{subject}': {'sent via ' if sent else 'NOT sent: '}{how}")
         delivered = delivered or sent
     if not delivered and not recipients(os.environ) and not os.environ.get("TEAMS_WEBHOOK_URL", "").strip():
         print("NOT sent: neither NOTIFY_EMAIL nor TEAMS_WEBHOOK_URL is set")

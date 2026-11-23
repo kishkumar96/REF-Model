@@ -48,7 +48,7 @@ get_token() {
   fi
 }
 
-# notify "<subject>" "<message>": email NOTIFY_EMAIL (comma-separated) and/or post to Teams (TEAMS_WEBHOOK_URL).
+# notify "<subject>" "<message>" ["<chat text>" ["<icon>"]]: email NOTIFY_EMAIL (comma-separated) and/or post to Teams (TEAMS_WEBHOOK_URL).
 # First the same route forecast_watchdog.py uses (SendGrid, then the SPC relay: see notify_email.py), which
 # does not depend on the Pacific API, so an upload failure can still be reported when the API is the problem.
 # Only if nothing was delivered and NOTIFY_EMAIL is set, the Pacific API's own mailer. Does nothing if neither
@@ -57,7 +57,7 @@ notify() {
   [ -n "${NOTIFY_EMAIL:-}" ] || [ -n "${TEAMS_WEBHOOK_URL:-}" ] || return 0
   [ "$DRY" = 1 ] && return 0
   local result
-  if result="$(python3 -I "$(dirname "$0")/notify_email.py" "$1" "$2" 2>&1)"; then log "  $result"; return 0; fi
+  if result="$(python3 -I "$(dirname "$0")/notify_email.py" "$1" "$2" "${3:-}" "${4:-}" 2>&1)"; then log "  $result"; return 0; fi
   [ -n "${NOTIFY_EMAIL:-}" ] || { log "  $result"; return 0; }   # Teams only: the API mailer is email
   log "  $result; trying the Pacific API mailer"
   local tok; tok="$(get_token)"; [ -n "$tok" ] || { log "  no token for the API mailer either: email not sent"; return 0; }
@@ -104,7 +104,7 @@ echo "$NEW" | while read -r id name issued; do
   pushfails=$(cat ".watch_pushfail/$id" 2>/dev/null || echo 0)
   if [ "$pushfails" -ge "$MAX_PUSH_TRIES" ]; then log "track $id ($name): upload failed $pushfails times, giving up (delete .watch_pushfail/$id to retry)"; continue; fi
   if [ -f "$dir/regional-summary.csv" ]; then FRESH=0; log "track $id ($name, issued $issued): unfinished, checking the upload"; else FRESH=1; log "track $id ($name, issued $issued): new"; fi
-  [ "$tries" = 0 ] && [ "$FRESH" = 1 ] && notify "New cyclone track: $name" "A new track $name (id $id, issued $issued) is available. REF is starting now; you will get another email when the run is on the dashboard."
+  [ "$tries" = 0 ] && [ "$FRESH" = 1 ] && notify "New cyclone track: $name" "A new track $name (id $id, issued $issued) is available. REF is starting now; you will get another message when the run is on the dashboard." "Track id $id, issued $issued. REF is starting now. You will get another message when the run is on the dashboard." "🌀"
   if [ "$DRY" = 1 ]; then log "  dry run: would run REF.sh then push $dir"; continue; fi
 
   if [ -f "$dir/regional-summary.csv" ]; then
@@ -115,7 +115,7 @@ echo "$NEW" | while read -r id name issued; do
   if [ ! -f "$dir/regional-summary.csv" ]; then
     echo $((tries + 1)) > ".watch_failed/$id"
     log "  REF run failed or produced no outputs (attempt $((tries + 1))/$MAX_TRIES)"
-    [ $((tries + 1)) -ge "$MAX_TRIES" ] && notify "REF run FAILED: $name" "The REF run for track $name (id $id) failed $MAX_TRIES times and will not be retried. See watch.log on the server. Delete .watch_failed/$id to retry."
+    [ $((tries + 1)) -ge "$MAX_TRIES" ] && notify "REF run FAILED: $name" "The REF run for track $name (id $id) failed $MAX_TRIES times and will not be retried. See watch.log on the server. Delete .watch_failed/$id to retry." "The REF run for $name (track $id) failed $MAX_TRIES times and will not be retried. Someone needs to look at the watcher on the server." "❌"
     continue
   fi
   if [ "$CAN_PUSH" = 0 ]; then log "  outputs saved in $dir, not uploaded (no Pacific login)"; continue; fi
@@ -126,7 +126,7 @@ echo "$NEW" | while read -r id name issued; do
     touch ".watch_done/$id"      # every country is complete, or none is published for this storm
     rm -f ".watch_pushfail/$id"
     if echo "$OUT" | grep -qE "created|completing|added run"; then
-      notify "REF run uploaded: $name" "The REF run for $name (track $id) finished and is on the Pacific Disaster API. $(echo "$OUT" | grep -E 'model run .* created|completing|added run|created event' | tr '\n' ' ')"
+      notify "REF run uploaded: $name" "The REF run for $name (track $id) finished and is on the Pacific Disaster API. $(echo "$OUT" | grep -E 'model run .* created|completing|added run|created event' | tr '\n' ' ')" "The REF run for $name (track $id) is on the Pacific Disaster API." "✅"
     elif echo "$OUT" | grep -q "affects no published country"; then
       log "  nothing to upload: the storm affects no published country"
     else
@@ -136,7 +136,7 @@ echo "$NEW" | while read -r id name issued; do
     pushfails=$((pushfails + 1)); echo "$pushfails" > ".watch_pushfail/$id"
     log "  push failed (attempt $pushfails/$MAX_PUSH_TRIES); it is retried at the next check, and finishes what was left undone"
     if [ "$pushfails" = 1 ] || [ "$pushfails" -ge "$MAX_PUSH_TRIES" ]; then
-      notify "REF upload FAILED: $name" "The REF run for $name (track $id) finished but the upload did not complete (attempt $pushfails of $MAX_PUSH_TRIES; token expired?). Outputs are in $dir. It is retried automatically; see watch.log."
+      notify "REF upload FAILED: $name" "The REF run for $name (track $id) finished but the upload did not complete (attempt $pushfails of $MAX_PUSH_TRIES; token expired?). Outputs are in $dir. It is retried automatically; see watch.log." "The REF run for $name (track $id) finished but the upload did not complete (attempt $pushfails of $MAX_PUSH_TRIES). It is retried automatically." "⚠️"
     fi
   fi
   rm -f ".watch_failed/$id"
