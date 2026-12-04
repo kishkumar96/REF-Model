@@ -160,7 +160,9 @@ def link_events(run_id, cyc, issued, cids):
     global _events
     for cid in cids:
         cname = NAME_BY_ID.get(cid, cid)
-        match = [e for e in events() if cyc.lower() in e["title"].lower() and e["country"] == cid]
+        # only REF (forecast, type 1) events: a post-disaster (type 3, PDIE) event of the same storm must never take REF runs
+        match = [e for e in events() if cyc.lower() in e["title"].lower() and e["country"] == cid
+                 and e.get("event_type", 1) == 1]
         if match:
             ev = match[0]
             if run_id in ev["model_runs"]:
