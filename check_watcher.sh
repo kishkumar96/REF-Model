@@ -40,7 +40,8 @@ for t in sorted(tr, key=lambda t: -t["id"])[:8]:
     if not t.get("issued_time") or "_" not in t["cyclone_name"]: continue
     age = (now - datetime.fromisoformat(t["issued_time"].replace("Z", "+00:00"))).total_seconds() / 3600
     stamp, _, cyc = t["cyclone_name"].partition("_")
-    has = f"Rapid Exposure Forecast - TC {cyc} {stamp}" in runs
+    base = f"Rapid Exposure Forecast - TC {cyc} {stamp}"
+    has = any(n == base or n.startswith(base + " (") for n in runs)   # runs are per country: "... (Tonga)"
     print(f"  {'OK  ' if has else ('WAIT' if age < 0.5 else 'WARN')}  track {t['id']} {t['cyclone_name']} (issued {age:.1f} h ago): {'run on the API' if has else 'NO run yet'}")
     if not has and age >= 0.5: missing.append(t["id"])
 sys.exit(1 if missing else 0)
