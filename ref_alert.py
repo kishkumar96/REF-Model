@@ -42,7 +42,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import notify_email  # noqa: E402
 
-DASHBOARD = "https://pdie-dashboard.spc.int"
+# the live dashboard; a country page is <DASHBOARD>/<slug>. REF_DASHBOARD_URL overrides it.
+DASHBOARD = os.environ.get("REF_DASHBOARD_URL", "https://opmthredds.gem.spc.int/partner2").rstrip("/")
 # Pacific Disaster API country id -> (name, dashboard slug, UTC offset in hours)
 COUNTRIES = {1: ("Fiji", None, 12), 2: ("Vanuatu", "vanuatu", 11), 3: ("Cook Islands", "cook-islands", -10),
              4: ("Tonga", "tonga", 13), 5: ("Samoa", "samoa", 13)}

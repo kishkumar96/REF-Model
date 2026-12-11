@@ -170,6 +170,11 @@ class Advise(Base):
         self.advise(CK_STORM)
         self.assertEqual(len(self.cards), 2)
 
+    def test_the_buttons_open_the_live_dashboard_country_page(self):
+        self.advise(CK_STORM)
+        self.assertEqual([a["url"] for a in self.cards[0]["actions"]],
+                         ["https://opmthredds.gem.spc.int/partner2/cook-islands"])
+
     def test_a_card_that_did_not_reach_teams_is_tried_again_next_time(self):
         self.teams_ok = False
         self.advise(CK_STORM)
