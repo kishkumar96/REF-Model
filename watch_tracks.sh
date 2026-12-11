@@ -35,7 +35,8 @@ MAX_AGE_H="${MAX_AGE_H:-48}"
 MAX_TRIES="${MAX_TRIES:-3}"
 MAX_PUSH_TRIES="${MAX_PUSH_TRIES:-12}"   # failed uploads are retried every check, for about 3 hours
 export PATH="/usr/bin:$PATH"
-mkdir -p .watch_failed .watch_done .watch_pushfail
+MAX_ALERT_TRIES="${MAX_ALERT_TRIES:-12}"   # an undelivered impact alert is retried every check, for about 3 hours
+mkdir -p .watch_failed .watch_done .watch_pushfail .watch_alertpending
 log() { echo "$(date -u +%FT%TZ) $*"; }
 
 get_token() {
@@ -65,6 +66,38 @@ notify() {
   local code; code=$(curl -s -m 30 -o /dev/null -w '%{http_code}' -X POST -H "Authorization: Token $tok" -H "Content-Type: application/json" -d "$body" "$P/mailer/send/")
   log "  email '$1' via the API mailer: HTTP $code"
 }
+
+# plain_uploaded <id> <name> <dir>: the old upload message, used when the impact alert cannot be sent
+plain_uploaded() {
+  notify "REF run uploaded: $2" "The REF run for $2 (track $1) finished and is on the Pacific Disaster API. Outputs are in $3." "The REF run for $2 (track $1) is on the Pacific Disaster API." "✅"
+}
+
+# send_alert <id> <name> <dir>: the impact alert (ref_alert.py). Returns 0 when done (sent, nothing due, or the
+# script broke and the plain message went instead), 1 when it should be retried at the next check.
+send_alert() {
+  local out rc; out="$(python3 -I ref_alert.py advise "$3" --track-id "$1" 2>&1)"; rc=$?
+  echo "$out" | while IFS= read -r l; do log "  $l"; done
+  [ "$rc" = 0 ] && return 0
+  [ "$rc" = 1 ] && return 1
+  log "  ref_alert.py broke (exit $rc); sending the plain upload message"
+  plain_uploaded "$1" "$2" "$3"
+  return 0
+}
+
+# impact alerts that were not delivered, retried before anything new (a newer run of the same storm then
+# supersedes them, which ref_alert.py knows). The marker holds "<attempts> <dir> <name>".
+if [ "$DRY" = 0 ]; then
+  for f in .watch_alertpending/*; do
+    [ -f "$f" ] || continue
+    aid=$(basename "$f"); read -r n adir aname < "$f"
+    log "track $aid ($aname): retrying the impact alert (attempt $((n + 1))/$MAX_ALERT_TRIES)"
+    if send_alert "$aid" "$aname" "$adir"; then rm -f "$f"
+    elif [ $((n + 1)) -ge "$MAX_ALERT_TRIES" ]; then
+      rm -f "$f"; log "  impact alert for track $aid not delivered after $MAX_ALERT_TRIES tries; sending the plain message"
+      plain_uploaded "$aid" "$aname" "$adir"
+    else echo "$((n + 1)) $adir $aname" > "$f"; fi
+  done
+fi
 
 # new tracks, oldest first: "<id> <cyclone_name> <issued_time>"
 NEW=$(python3 -I - "$MAX_AGE_H" "$P" "${OUTPUT_DIR:-outputs}" <<'PY'
@@ -134,14 +167,11 @@ echo "$NEW" | while read -r id name issued; do
     touch ".watch_done/$id"      # every country is complete, or none is published for this storm
     rm -f ".watch_pushfail/$id"
     if echo "$OUT" | grep -qE "created|completing|added run"; then
-      # the impact alert (ref_alert.py): every run by email, a Teams card only when the picture changed. If it
-      # cannot deliver, or breaks, the plain message below goes out instead (it can also use the API mailer).
-      if ALERT="$(python3 -I ref_alert.py advise "$dir" --track-id "$id" 2>&1)"; then
-        echo "$ALERT" | while IFS= read -r l; do log "  $l"; done
-      else
-        echo "$ALERT" | while IFS= read -r l; do log "  $l"; done
-        log "  impact alert not delivered; sending the plain upload message"
-        notify "REF run uploaded: $name" "The REF run for $name (track $id) finished and is on the Pacific Disaster API. $(echo "$OUT" | grep -E 'model run .* created|completing|added run|created event' | tr '\n' ' ')" "The REF run for $name (track $id) is on the Pacific Disaster API." "✅"
+      # the impact alert: every run by email, a Teams card only when the picture changed. The track is done
+      # (.watch_done), so an undelivered alert gets its own marker and is retried at the next checks.
+      if ! send_alert "$id" "$name" "$dir"; then
+        echo "1 $dir $name" > ".watch_alertpending/$id"
+        log "  impact alert not delivered; retried at the next check"
       fi
     elif echo "$OUT" | grep -q "affects no published country"; then
       log "  nothing to upload: the storm affects no published country"

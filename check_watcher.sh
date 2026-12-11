@@ -25,6 +25,7 @@ if [ -f watch.log ]; then
   [ -z "$e" ] && ok "no errors in watch.log" || { warn "recent problems in watch.log:"; echo "$e" | sed 's/^/        /'; }
 fi
 ls .watch_failed/* >/dev/null 2>&1 && warn "tracks stuck after repeated failures: $(ls .watch_failed | tr '\n' ' ')" || ok "no tracks stuck in retry"
+ls .watch_alertpending/* >/dev/null 2>&1 && warn "impact alerts waiting for a retry: track $(ls .watch_alertpending | tr '\n' ' ')- see watch.log" || ok "no impact alerts waiting for a retry"
 ls .watch_pushfail/* >/dev/null 2>&1 && warn "uploads being retried (a country is unfinished): track $(ls .watch_pushfail | tr '\n' ' ')- see watch.log" || ok "no uploads waiting for a retry"
 
 echo "3. Is the API up to date with the newest tracks?"

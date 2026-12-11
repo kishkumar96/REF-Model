@@ -3,7 +3,8 @@
 last alert for the same storm. Sent by watch_tracks.sh after a successful upload (notify_email.py does the sending).
 
   ref_alert.py advise <run folder> [--track-id ID]
-        decide, send, save state. Exit 0 = sent, or nothing was due; 1 = nothing could be delivered;
+        decide, send, save state. Exit 0 = done (sent, or nothing was due, or superseded by a newer run);
+        1 = a due message was not delivered: state is unchanged and watch_tracks.sh retries it at the next check;
         anything else = this script broke (watch_tracks.sh then sends its old plain message instead).
   ref_alert.py preview <run folder>... [--out DIR]
         replay the folders in time order against an empty state, as if each had just been uploaded, and write
@@ -11,29 +12,40 @@ last alert for the same storm. Sent by watch_tracks.sh after a successful upload
   ref_alert.py teams-test <run folder>
         post that folder's card to Teams, marked as a test. State unchanged.
 
-What is shown (from regional-summary.csv): per country, the strongest wind class, peak wind, people and buildings
-in the forecast wind areas, in the track uncertainty and in floodplains, exposed schools/health/evacuation
-centres, and the most affected regions; a button to the country's dashboard.
+WHAT IS SHOWN, per released country:
+  * people and buildings in each REF wind class (total-by-windspeed.csv), with REF's certainty kept: "possible
+    storm-force" is not "storm-force". The class speeds are thresholds (gale >=34 kt, storm >=48 kt, hurricane
+    >=64 kt), shown as such, never as an upper limit. Only the radius of maximum winds carries a real figure, the
+    forecast peak, and it is shown as that.
+  * people in the track uncertainty and in mapped floodplains (location only: not a flood forecast), exposed
+    schools / health facilities / evacuation centres, the most affected regions (regional-summary.csv)
+  * the hazard data quality (hazard-intensity-metadata.csv), with a warning when wind-radius data is missing
+  * the forecast track's time window (from the API's track record; left out if the API cannot be read)
+  * a button to the country's dashboard; optionally (REF_WARNING_LINKS=1, OFF by default) a link to the agency
+    whose official warnings apply (WARNINGS below: not confirmed, check before turning it on)
 
 DATA SEPARATION: only countries in PUBLISH_COUNTRIES (default "3,5", as push_runs.py) appear, and a row whose
-country cannot be recognised is dropped (fails closed). A withheld country is not named, counted or hinted at.
+country cannot be recognised is dropped (fails closed). Saved state is filtered by the same list, so withholding
+a country later cannot produce a message about it. A withheld country is not named, counted or hinted at.
 
 WHEN: the email gets every uploaded run (it is the record). Teams gets a card only when the picture changes
 (TEAMS_ONLY_ON_CHANGE=1, the default), compared with the last card for the same storm:
   first      the storm's first alert
-  new        a country (or one of its regions) enters the forecast wind areas / track uncertainty
-  up / down  a country's strongest wind class changes
+  new        a country, or a populated region of it, enters the wind areas or the track uncertainty
+  up / down  a country's wind band changes (bands: track uncertainty, gale, storm, hurricane; "possible" and
+             definite share a band, so the class flickering between neighbours is not news). A rise is reported
+             at once, a drop only once it has lasted CLEAR_TRACKS (2) tracks
   higher / lower   people affected change by at least CHANGE_PCT % (25) and CHANGE_MIN_PEOPLE (50)
-  eased      a country is clear for CLEAR_TRACKS (2) tracks in a row, so a one-track blip does not flip it
-State: ALERT_STATE_FILE (default .watch_alerts.json here). An alert that is not delivered leaves it unchanged.
+  outside    no exposure identified in the REF footprints for CLEAR_TRACKS tracks in a row
+State: ALERT_STATE_FILE (default .watch_alerts.json here).
 """
 import argparse
 import csv
-import glob
 import html
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -44,32 +56,77 @@ import notify_email  # noqa: E402
 
 # the live dashboard; a country page is <DASHBOARD>/<slug>. REF_DASHBOARD_URL overrides it.
 DASHBOARD = os.environ.get("REF_DASHBOARD_URL", "https://opmthredds.gem.spc.int/partner2").rstrip("/")
+API = os.environ.get("PARTNER_API_URL", "https://pacific-disaster-api.spc.int/partner_api/v1")
 # Pacific Disaster API country id -> (name, dashboard slug, UTC offset in hours)
 COUNTRIES = {1: ("Fiji", None, 12), 2: ("Vanuatu", "vanuatu", 11), 3: ("Cook Islands", "cook-islands", -10),
              4: ("Tonga", "tonga", 13), 5: ("Samoa", "samoa", 13)}
-# REF's Overall_Winds classes, weakest first. 1 = only inside the track uncertainty.
-CLASSES = ["Track Uncertainty", "Possible Gale Winds", "Gale Winds", "Possible Storm Winds", "Storm Winds",
-           "Hurricane Winds", "Radius of Maximum Winds"]
-RANK = {c.lower(): i + 1 for i, c in enumerate(CLASSES)}
-LABEL = {0: "Not affected", **{i + 1: c[0] + c[1:].lower() for i, c in enumerate(CLASSES)}}
-LABEL[1] = "Track uncertainty only"
-# A country's band comes from its modelled peak wind, not REF's class names: "Radius of Maximum Winds" says where
-# a region is (near the centre), not how strong the wind is. Coarse on purpose, so a class that flickers between
-# neighbours from track to track is not news. 0 not affected, 1 track uncertainty only, then by peak wind.
-BAND_LABEL = {0: "not affected", 1: "track uncertainty only", 2: "gale-force winds", 3: "storm-force winds",
-              4: "hurricane-force winds"}
+# Who issues the official warnings, shown only with REF_WARNING_LINKS=1. NOT CONFIRMED (2026-12-11): Tonga and
+# Vanuatu pages answered; met.gov.ck did not and no Samoa site was found, so those two point at RSMC Nadi.
+WARNINGS = {2: ("Vanuatu Meteorology and Geo-Hazards Department", "https://www.vmgd.gov.vu"),
+            3: ("RSMC Nadi (Fiji Meteorological Service)", "https://www.met.gov.fj"),
+            4: ("Tonga Meteorological Services", "https://met.gov.to/index_files/WarningServices.htm"),
+            5: ("RSMC Nadi (Fiji Meteorological Service)", "https://www.met.gov.fj")}
 
-
-def band_of(rank, peak_kt):
-    if rank <= 1:
-        return rank
-    return 4 if peak_kt >= 64 else 3 if peak_kt >= 48 else 2
-# banner / label colour by band (Adaptive Cards take named colours only)
-STYLE = lambda b: "attention" if b >= 3 else "warning" if b == 2 else "accent" if b == 1 else "good"   # noqa: E731
-COLOR = lambda b: "Attention" if b >= 3 else "Warning" if b == 2 else "Accent" if b == 1 else "Good"   # noqa: E731
-TAG = {"first": ("FIRST", "Accent"), "new": ("NEW", "Warning"), "up": ("UP", "Attention"), "down": ("DOWN", "Good"),
-       "higher": ("HIGHER", "Warning"), "lower": ("LOWER", "Good"), "eased": ("EASED", "Good")}
+# REF's wind classes ("Danger" / "Overall_Winds"), weakest first: (name, band, short label)
+# band: 1 track uncertainty, 2 gale, 3 storm, 4 hurricane. The radius of maximum winds gets its band from its
+# own wind figure (the forecast peak), see cls_band.
+CLASSES = [("Track Uncertainty", 1, "track uncertainty", ""),
+           ("Possible Gale Winds", 2, "possible gale-force winds", "≥34 kt"),
+           ("Gale Winds", 2, "gale-force winds", "≥34 kt"),
+           ("Possible Storm Winds", 3, "possible storm-force winds", "≥48 kt"),
+           ("Storm Winds", 3, "storm-force winds", "≥48 kt"),
+           ("Possible Hurricane Winds", 4, "possible hurricane-force winds", "≥64 kt"),
+           ("Hurricane Winds", 4, "hurricane-force winds", "≥64 kt"),
+           ("Radius of Maximum Winds", None, "radius of maximum winds", "")]
+RANK = {c[0].lower(): i + 1 for i, c in enumerate(CLASSES)}
+RMW = RANK["radius of maximum winds"]
+BAND_LABEL = {0: "no exposure identified", 1: "track uncertainty only", 2: "gale-force winds",
+              3: "storm-force winds", 4: "hurricane-force winds"}
+STYLE = {0: "good", 1: "accent", 2: "warning", 3: "attention", 4: "attention"}
+COLOR = {0: "Good", 1: "Accent", 2: "Warning", 3: "Attention", 4: "Attention"}
+TAG = {"data": ("DATA", "Attention"), "first": ("FIRST", "Accent"), "new": ("NEW", "Warning"), "up": ("UP", "Attention"), "down": ("DOWN", "Good"),
+       "higher": ("HIGHER", "Warning"), "lower": ("LOWER", "Good"), "outside": ("OUTSIDE", "Good")}
 FOLDER = re.compile(r"^(\d{10})_(.+)_(\d{8}T\d{6}Z)$")
+NEXT_ACTION = ("REF runs again on each new official track (usually every 6 h). For warnings and what to do, "
+               "follow the national meteorological service and disaster management office.")
+FOOTER = ("Modelled exposure from the Rapid Exposure Forecast (REF), not observed damage. Wind classes are REF's "
+          "footprints with their thresholds, not point forecasts. Floodplain counts are who lives in mapped "
+          "floodplains, not a flood forecast. Only countries released on the dashboard are shown.")
+
+
+def rank_of(cls):
+    cls = (cls or "").strip().lower()
+    return RANK.get(cls, RANK["gale winds"] if cls else 0)    # an unknown class counts as wind exposure
+
+
+def kt_band(kt):
+    return 4 if kt >= 64 else 3 if kt >= 48 else 2
+
+
+def cls_band(rank, kt=0):
+    if not rank:
+        return 0
+    return kt_band(kt) if rank == RMW else CLASSES[rank - 1][1]
+
+
+def cls_label(rank, kt=0, detail=True):
+    """'possible storm-force winds (≥48 kt)'; detail=False leaves out the bracket"""
+    if not rank:
+        return "no exposure identified"
+    if rank == RMW:
+        return "radius of maximum winds" + (f" (forecast peak about {fmt(kt)} kt)" if kt else "")
+    name, _, label, threshold = CLASSES[rank - 1]
+    return label + (f" ({threshold})" if threshold and detail else "")
+
+
+def country_label(c):
+    """a country's state in words, keeping REF's certainty: 'possible storm-force winds'"""
+    if not c["band"]:
+        return "no exposure identified"
+    if c["band"] == 1:
+        return "track uncertainty only"
+    top = c["classes"][0]
+    return cls_label(top["rank"], top["kt"], detail=False)
 
 
 # ── reading a run ─────────────────────────────────────────────────────────────────────────────────────
@@ -96,6 +153,11 @@ def num(v):
         return 0.0
 
 
+def read_csv(folder, name):
+    with open(os.path.join(folder, name), encoding="utf-8-sig", newline="") as fh:
+        return list(csv.DictReader(fh))
+
+
 def run_info(folder):
     """(storm, cyclone_name, issued UTC datetime) from a folder named <stamp>_<storm>_<issued>."""
     m = FOLDER.match(os.path.basename(os.path.normpath(folder)))
@@ -106,79 +168,140 @@ def run_info(folder):
 
 
 def summarise(folder, publish):
-    """{country name: summary} for the released countries in the run (all of them, affected or not)."""
+    """{country name: summary} for the released countries in the run (all of them, exposed or not)."""
     out = {}
-    with open(os.path.join(folder, "regional-summary.csv"), encoding="utf-8-sig", newline="") as fh:
-        for row in csv.DictReader(fh):
-            cid = country_of(row.get("Country"))
-            if cid is None or cid not in publish:
-                continue                      # withheld or unrecognised: never shown
-            name, slug, offset = COUNTRIES[cid]
-            c = out.setdefault(name, {"id": cid, "slug": slug, "utc_offset": offset, "rank": 0, "peak_kmph": 0,
-                                      "peak_kt": 0, "people": 0, "buildings": 0, "people_cone": 0,
-                                      "buildings_cone": 0, "people_flood": 0, "buildings_flood": 0,
-                                      "facilities": {"schools": [0, 0], "health facilities": [0, 0],
-                                                     "evacuation centres": [0, 0]},
-                                      "regions": []})
-            cls = (row.get("Overall_Winds") or "").strip()
-            rank = RANK.get(cls.lower(), 2 if cls else 0)    # an unknown class counts as wind exposure
-            people, cone = num(row.get("Exposed_Population")), num(row.get("Population_in_Track_Uncertainty"))
-            c["rank"] = max(c["rank"], rank)
-            c["peak_kmph"] = max(c["peak_kmph"], num(row.get("Max_WindSpeed_kmph")))
-            c["peak_kt"] = max(c["peak_kt"], num(row.get("Max_WindSpeed_knots")))
-            c["people"] += people
-            c["buildings"] += num(row.get("Exposed_Buildings"))
-            c["people_cone"] += cone
-            c["buildings_cone"] += num(row.get("Buildings_In_Track_Uncertainty"))
-            c["people_flood"] += num(row.get("Population_in_Floodplains"))
-            c["buildings_flood"] += num(row.get("Buildings_in_Floodplains"))
-            for key, col in (("schools", "Schools"), ("health facilities", "Health_Facilties"),
-                             ("evacuation centres", "Evacuation_Centres")):
-                c["facilities"][key][0] += num(row.get(f"Exposed_{col}"))
-                c["facilities"][key][1] += num(row.get(f"{col}_in_Track_Uncertainty"))
-            if rank:
-                c["regions"].append({"name": row.get("Region", "?"), "rank": rank, "people": people,
-                                     "people_cone": cone})
+
+    def country(row):
+        cid = country_of(row.get("Country"))
+        if cid is None or cid not in publish:
+            return None                                   # withheld or unrecognised: never shown
+        name, slug, offset = COUNTRIES[cid]
+        return out.setdefault(name, {
+            "id": cid, "slug": slug, "utc_offset": offset, "classes": [], "rank": 0, "band": 0,
+            "people_wind": 0, "people_cone": 0, "people_flood": 0, "buildings_flood": 0,
+            "facilities": {"schools": [0, 0], "health facilities": [0, 0], "evacuation centres": [0, 0]},
+            "regions": []})
+
+    for row in read_csv(folder, "total-by-windspeed.csv"):          # people per wind class
+        c = country(row)
+        rank = rank_of(row.get("Danger")) if (row.get("Danger") or "").lower() != "not exposed" else 0
+        people, buildings = num(row.get("Population")), num(row.get("Buildings"))
+        if c is None or not rank or not (people or buildings):
+            continue
+        kt = num(row.get("WindSpeed")) if rank == RMW else 0
+        c["classes"].append({"rank": rank, "band": cls_band(rank, kt), "kt": kt, "people": people,
+                             "buildings": buildings})
+        if rank == 1:
+            c["people_cone"] += people
+        else:
+            c["people_wind"] += people
+    for row in read_csv(folder, "regional-summary.csv"):            # floodplains, facilities, regions
+        c = country(row)
+        if c is None:
+            continue
+        c["people_flood"] += num(row.get("Population_in_Floodplains"))
+        c["buildings_flood"] += num(row.get("Buildings_in_Floodplains"))
+        for key, col in (("schools", "Schools"), ("health facilities", "Health_Facilties"),
+                         ("evacuation centres", "Evacuation_Centres")):
+            c["facilities"][key][0] += num(row.get(f"Exposed_{col}"))
+            c["facilities"][key][1] += num(row.get(f"{col}_in_Track_Uncertainty"))
+        rank = rank_of(row.get("Overall_Winds"))
+        if rank:
+            c["regions"].append({"name": row.get("Region", "?"), "rank": rank,
+                                 "people": num(row.get("Exposed_Population")),
+                                 "people_cone": num(row.get("Population_in_Track_Uncertainty"))})
     for c in out.values():
-        c["band"] = band_of(c["rank"], c["peak_kt"])
+        c["classes"].sort(key=lambda k: (-k["band"], -k["rank"]))
         c["regions"].sort(key=lambda r: (-r["rank"], -r["people"], -r["people_cone"]))
+        if c["classes"]:
+            c["band"], c["rank"] = c["classes"][0]["band"], c["classes"][0]["rank"]
     return out
+
+
+def quality(folder):
+    """The run's hazard data quality: (one-line summary or None, warning or None)."""
+    try:
+        q = read_csv(folder, "hazard-intensity-metadata.csv")[0]
+    except (OSError, IndexError):     # older runs: not known to be incomplete, so a note rather than a warning
+        return "Hazard data quality not reported for this run.", None
+    pts, gale = int(num(q.get("Forecast_Points"))), num(q.get("Percent_With_Gale_Wind_Data"))
+    line = (f"Wind-radius data for {pts} forecast points: gale {fmt(gale)}%, storm "
+            f"{fmt(num(q.get('Percent_With_Storm_Wind_Data')))}%, hurricane "
+            f"{fmt(num(q.get('Percent_With_Hurricane_Wind_Data')))}%")
+    summary = (q.get("Summary") or "").strip()
+    if summary.lower().startswith("missing") or gale < 50:
+        return line, (f"Hazard data incomplete: {summary or 'little wind-radius data'}. The wind areas, and so the "
+                      "exposure, may be understated; do not read a low count as low risk.")
+    return line, None
+
+
+def fetch_track(env, track_id=None, cyclone_name=None):
+    """The API's track record (by id, or the newest with that cyclone_name); None if it cannot be read.
+    curl, as the rest of the repo: the server blocks Python's own HTTP client. REF_TRACK_LOOKUP=0 turns it off."""
+    if env.get("REF_TRACK_LOOKUP", "1") == "0":
+        return None
+
+    def get(url):
+        r = subprocess.run(["curl", "-s", "-m", "30", url], capture_output=True, text=True)
+        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
+    try:
+        if track_id:
+            return get(f"{API}/cyclone_track/{track_id}/?format=json")
+        if cyclone_name:
+            if "_tracks" not in fetch_track.__dict__:
+                d = get(f"{API}/cyclone_track/?format=json")
+                fetch_track._tracks = d.get("results", d) if isinstance(d, dict) else (d or [])
+            hits = [t for t in fetch_track._tracks if t.get("cyclone_name") == cyclone_name]
+            return max(hits, key=lambda t: int(t["id"])) if hits else None
+    except (ValueError, KeyError, OSError):
+        return None
+    return None
+
+
+def track_window(track):
+    """(first, last) forecast time of the track record, or None"""
+    try:
+        geo = track["geometry"]
+        geo = json.loads(geo) if isinstance(geo, str) else geo
+        times = sorted(datetime.fromisoformat(f["properties"]["Time"].replace("Z", "+00:00"))
+                       for f in geo["features"] if f.get("properties", {}).get("Time"))
+        return (times[0], times[-1]) if times else None
+    except (TypeError, KeyError, ValueError, AttributeError):
+        return None
 
 
 def key_people(c):
     """the number a change is judged on: people in wind areas, or in the cone when that is all there is"""
-    return c["people"] if c["band"] >= 2 else c["people_cone"]
+    return c["people_wind"] if c["band"] >= 2 else c["people_cone"]
 
 
 # ── what changed ──────────────────────────────────────────────────────────────────────────────────────
 def changes(previous, current, streak, env, storm):
     """Compare with the snapshot of the storm's last alert. previous is None before the first one.
-    Returns (list of (kind, country or None, text), new clear streak)."""
+    Returns (list of (kind, country or None, text), new streak)."""
     clear_tracks = int(env.get("CLEAR_TRACKS", "2"))
     pct, floor = float(env.get("CHANGE_PCT", "25")) / 100, float(env.get("CHANGE_MIN_PEOPLE", "50"))
-    affected = {n: c for n, c in current.items() if c["rank"]}
+    affected = {n: c for n, c in current.items() if c["band"]}
     if previous is None:
-        if not affected:
-            return [], {}
-        return [("first", None, f"First REF alert for TC {storm}")], {}
+        return ([("first", None, f"First REF alert for TC {storm}")] if affected else []), {}
     out, new_streak = [], {}
     for name, c in sorted(affected.items()):
         b = previous.get(name)
-        if not b or not b["rank"]:
-            out.append(("new", name, f"{name} is now affected: {BAND_LABEL[c['band']]}"))
+        if not b or not b["band"]:
+            out.append(("new", name, f"{name}: exposure identified, {country_label(c)}"))
             continue
-        now_b, was_b = c["band"], b.get("band", b["rank"] and 2)
+        now_b, was_b = c["band"], b["band"]
         if now_b > was_b:
-            out.append(("up", name, f"{name} moved up from {BAND_LABEL[was_b]} to {BAND_LABEL[now_b]}"))
+            out.append(("up", name, f"{name} up to {country_label(c)}, from {b.get('label', BAND_LABEL[was_b])}"))
         elif now_b < was_b:      # a drop is reported only once it has lasted CLEAR_TRACKS tracks
             key = f"{name}:down"
             new_streak[key] = streak.get(key, 0) + 1
             if new_streak[key] >= clear_tracks:
                 del new_streak[key]
-                out.append(("down", name, f"{name} moved down from {BAND_LABEL[was_b]} to {BAND_LABEL[now_b]} "
-                                          f"({clear_tracks} tracks in a row)"))
+                out.append(("down", name, f"{name} down to {country_label(c)}, from "
+                                          f"{b.get('label', BAND_LABEL[was_b])} ({clear_tracks} tracks in a row)"))
         else:
-            now, before = key_people(c), b["people"] if now_b >= 2 else b["people_cone"]
+            now, before = key_people(c), b["people_wind"] if now_b >= 2 else b["people_cone"]
             where = "in wind areas" if now_b >= 2 else "in the track uncertainty"
             if now - before >= max(floor, before * pct):
                 out.append(("higher", name, f"{name}: {fmt(now)} people {where}, up from {fmt(before)}"))
@@ -190,11 +313,12 @@ def changes(previous, current, streak, env, storm):
             more = f" and {len(newly) - 3} more" if len(newly) > 3 else ""
             out.append(("new", name, f"{name}: now in the wind areas: {', '.join(newly[:3])}{more}"))
     for name, b in sorted(previous.items()):
-        if b["rank"] and name not in affected:
+        if b["band"] and name not in affected:
             new_streak[name] = streak.get(name, 0) + 1
             if new_streak[name] >= clear_tracks:
                 del new_streak[name]
-                out.append(("eased", name, f"{name} is no longer affected ({clear_tracks} tracks in a row)"))
+                out.append(("outside", name, f"{name}: no exposure identified in the current REF wind and "
+                                             f"track-uncertainty footprints ({clear_tracks} tracks in a row)"))
     return out, new_streak
 
 
@@ -202,13 +326,21 @@ def snapshot(current, previous, streak):
     """What the next alert is compared with: the picture now, except that a country whose drop or clearing is
     still being counted (in streak) keeps its earlier entry, so a one-track dip cannot reset the baseline."""
     pending = {k.split(":")[0] for k in streak}
-    snap = {n: {"rank": c["rank"], "band": c["band"], "people": c["people"], "people_cone": c["people_cone"],
+    snap = {n: {"band": c["band"], "label": country_label(c), "people_wind": c["people_wind"], "people_cone": c["people_cone"],
                 "regions": {r["name"]: r["rank"] for r in c["regions"]}}
-            for n, c in current.items() if c["rank"] and n not in pending}
+            for n, c in current.items() if c["band"] and n not in pending}
     for n in pending:
-        if (previous or {}).get(n, {}).get("rank"):
+        if (previous or {}).get(n, {}).get("band"):
             snap[n] = previous[n]
     return snap
+
+
+def released_only(storm_state, publish):
+    """Saved state for released countries only: withholding a country later must not produce a message about it"""
+    ok = {COUNTRIES[i][0] for i in publish if i in COUNTRIES}
+    snap = storm_state.get("snapshot")
+    return (None if snap is None else {n: b for n, b in snap.items() if n in ok},
+            {k: v for k, v in storm_state.get("clear_streak", {}).items() if k.split(":")[0] in ok})
 
 
 # ── words ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -220,43 +352,53 @@ def local(dt, offset):
     return (dt + timedelta(hours=offset)).strftime("%a %d %b %H:%M")
 
 
-def headline(storm, current):
-    affected = {n: c for n, c in current.items() if c["rank"]}
-    wind = {n: c for n, c in affected.items() if c["band"] >= 2}
-    worst = max((c["band"] for c in affected.values()), default=0)
-    if wind:   # lead with the strongest band and where it is: a sum over countries would let a large population
-        # under 'possible gale' outweigh a small one under storm-force winds
-        top = sorted(n for n, c in wind.items() if c["band"] == worst)
-        title = f"TC {storm}: {BAND_LABEL[worst]} forecast for {join(top)}"
-    elif affected:
-        title = f"TC {storm}: {join(sorted(affected))} inside the track uncertainty only"
-    else:
-        title = f"TC {storm}: no exposure in the released countries"
-    parts = []
-    for n, c in sorted(affected.items(), key=lambda kv: (-kv[1]["band"], -key_people(kv[1]))):
-        if c["band"] >= 2:
-            s = f"{n}: {fmt(c['people'])} people, winds up to {fmt(c['peak_kmph'])} km/h"
-            if c["people_cone"]:
-                s += f"; {fmt(c['people_cone'])} more in the track uncertainty"
-        else:
-            s = f"{n}: {fmt(c['people_cone'])} people in the track uncertainty"
-        parts.append(s)
-    return title, ". ".join(parts) + ("." if parts else ""), worst
-
-
 def join(names):
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def country_facts(c):
+def ordered(current):
+    return sorted(((n, c) for n, c in current.items() if c["band"]),
+                  key=lambda kv: (-kv[1]["band"], -kv[1]["rank"], -key_people(kv[1])))
+
+
+def headline(storm, current, incomplete=False):
+    """(title, subtitle, worst band). The title names the strongest class with its certainty and where it is."""
+    shown = ordered(current)
+    if not shown:
+        return (f"TC {storm}: hazard data incomplete, no exposure could be identified" if incomplete
+                else f"TC {storm}: no exposure identified in the released countries"), "", 0
+    worst = shown[0][1]
+    top = worst["classes"][0]
+    same = [n for n, c in shown if c["band"] == worst["band"] and c["rank"] == worst["rank"]]
+    if worst["band"] == 1:
+        title = f"TC {storm}: {join(same)} inside the track uncertainty only"
+    elif top["rank"] == RMW:
+        title = f"TC {storm}: {join(same)} within the {cls_label(RMW, top['kt'])}"
+    else:
+        title = f"TC {storm}: {cls_label(top['rank'])} forecast for {join(same)}"
+    parts = []
+    for n, c in shown:
+        wind = [f"{fmt(k['people'])} in {cls_label(k['rank'], detail=False).replace(' winds', '')} winds"
+                for k in c["classes"] if k["rank"] > 1 and k["people"]]
+        s = f"{n}: " + ("; ".join(wind) if wind else "no people in wind areas")
+        if c["people_cone"]:
+            s += f"; {fmt(c['people_cone'])} in the track uncertainty" if wind else \
+                 f" ({fmt(c['people_cone'])} in the track uncertainty)"
+        parts.append(s)
+    return title, ". ".join(parts) + ".", worst["band"]
+
+
+def class_lines(c):
+    """one line per REF class the country has people or buildings in, strongest first"""
+    return [f"{fmt(k['people'])} people · {fmt(k['buildings'])} buildings in {cls_label(k['rank'], k['kt'])}"
+            for k in c["classes"]]
+
+
+def country_facts(c, env):
     facts = []
-    if c["band"] >= 2:
-        facts.append(("Strongest winds", f"{BAND_LABEL[c['band']].capitalize()}, up to {fmt(c['peak_kmph'])} km/h ({fmt(c['peak_kt'])} kt)"))
-        facts.append(("In wind areas", f"{fmt(c['people'])} people · {fmt(c['buildings'])} buildings"))
-    if c["people_cone"] or c["buildings_cone"]:
-        facts.append(("In track uncertainty", f"{fmt(c['people_cone'])} people · {fmt(c['buildings_cone'])} buildings"))
     if c["people_flood"] or c["buildings_flood"]:
-        facts.append(("In floodplains", f"{fmt(c['people_flood'])} people · {fmt(c['buildings_flood'])} buildings"))
+        facts.append(("In mapped floodplains", f"{fmt(c['people_flood'])} people · {fmt(c['buildings_flood'])} "
+                                               "buildings (where they live, not a flood forecast)"))
     fac = [(k, v) for k, v in c["facilities"].items() if v[0] or v[1]]
     if fac:
         facts.append(("Facilities", " · ".join(
@@ -266,45 +408,54 @@ def country_facts(c):
     if top:
         more = f" + {len(c['regions']) - 4} more" if len(c["regions"]) > 4 else ""
         facts.append(("Most affected", ", ".join(
-            f"{r['name']} ({LABEL[r['rank']].lower()}, {fmt(r['people'] or r['people_cone'])})" for r in top) + more))
+            f"{r['name']} ({cls_label(r['rank'], detail=False)}, {fmt(r['people'] or r['people_cone'])})"
+            for r in top) + more))
+    if env.get("REF_WARNING_LINKS", "0") == "1" and c["id"] in WARNINGS:
+        agency, url = WARNINGS[c["id"]]
+        facts.append(("Official warnings", f"[{agency}]({url})"))
     return facts
 
 
-def when_line(issued, track_id, current):
+def when_lines(issued, track_id, current, window):
     bits = ([f"Track {track_id}"] if track_id else []) + [f"issued {issued:%d %b %Y %H:%M} UTC"]
     seen = set()
-    for n, c in sorted(current.items()):
-        if c["rank"] and c["utc_offset"] not in seen:
+    for n, c in ordered(current):
+        if c["utc_offset"] not in seen:
             seen.add(c["utc_offset"])
             bits.append(f"{n} {local(issued, c['utc_offset'])}")
-    return "  ·  ".join(bits)
-
-
-FOOTER = ("Modelled exposure from the Rapid Exposure Forecast (REF), not observed damage. "
-          "Only countries released on the dashboard are shown.")
+    win = (f"Forecast track {window[0]:%d %b %H:%M} to {window[1]:%d %b %H:%M} UTC" if window
+           else "Forecast track window not available")
+    return "  ·  ".join(bits), win
 
 
 def tb(text, **kw):
     return {"type": "TextBlock", "text": text, "wrap": True, **kw}
 
 
-def card(storm, issued, track_id, current, change_list, test=False, since=None):
-    title, subtitle, worst = headline(storm, current)
+def card(ev, env, test=False):
+    storm, current, change_list = ev["storm"], ev["current"], ev["changes"]
+    title, subtitle, worst = headline(storm, current, bool(ev["quality_warning"]))
     banner = [tb("PACIFIC  ·  RAPID EXPOSURE FORECAST", size="Small", weight="Bolder", isSubtle=True, spacing="None"),
               tb(title, size="Large", weight="Bolder", spacing="Small")]
     if subtitle:
         banner.append(tb(subtitle, spacing="Small"))
     if test:
         banner.append(tb("Test message: not a new alert", size="Small", weight="Bolder", color="Accent"))
-    body = [{"type": "Container", "style": STYLE(worst), "bleed": True, "items": banner},
-            tb(when_line(issued, track_id, current), size="Small", isSubtle=True, spacing="Small"),
-            tb("WHAT CHANGED", weight="Bolder", size="Small", isSubtle=True, spacing="Large")]
-    for kind, _, text in change_list or [("same", None, f"No significant change since {since or 'the last alert'}")]:
+    when, win = when_lines(ev["issued"], ev["track_id"], current, ev["window"])
+    style = "warning" if ev["quality_warning"] and worst < 2 else STYLE[worst]   # never green on bad data
+    body = [{"type": "Container", "style": style, "bleed": True, "items": banner},
+            tb(when, size="Small", isSubtle=True, spacing="Small"),
+            tb(win, size="Small", isSubtle=True, spacing="None")]
+    if ev["quality_warning"]:
+        body.append({"type": "Container", "style": "attention", "spacing": "Medium", "items": [
+            tb(ev["quality_warning"], weight="Bolder", size="Small")]})
+    body.append(tb("WHAT CHANGED", weight="Bolder", size="Small", isSubtle=True, spacing="Large"))
+    for kind, _, text in change_list or [("same", None, f"No significant change since {ev['since'] or 'the last alert'}")]:
         tag, color = TAG.get(kind, ("SAME", "Default"))
         body.append({"type": "ColumnSet", "spacing": "Small", "columns": [
-            {"type": "Column", "width": "70px", "items": [tb(tag, size="Small", weight="Bolder", color=color)]},
+            {"type": "Column", "width": "75px", "items": [tb(tag, size="Small", weight="Bolder", color=color)]},
             {"type": "Column", "width": "stretch", "items": [tb(text)]}]})
-    shown = sorted(((n, c) for n, c in current.items() if c["rank"]), key=lambda kv: (-kv[1]["band"], -key_people(kv[1])))
+    shown = ordered(current)
     if shown:
         body.append(tb("COUNTRIES", weight="Bolder", size="Small", isSubtle=True, spacing="Large"))
     for name, c in shown:
@@ -312,25 +463,44 @@ def card(storm, issued, track_id, current, change_list, test=False, since=None):
             {"type": "ColumnSet", "columns": [
                 {"type": "Column", "width": "stretch", "items": [tb(name, size="Medium", weight="Bolder")]},
                 {"type": "Column", "width": "auto", "verticalContentAlignment": "Center",
-                 "items": [tb(BAND_LABEL[c["band"]].capitalize(), weight="Bolder", color=COLOR(c["band"]))]}]},
-            {"type": "FactSet", "spacing": "Small", "facts": [{"title": k, "value": v} for k, v in country_facts(c)]}]})
-    body.append(tb(FOOTER, size="Small", isSubtle=True, spacing="Large"))
+                 "items": [tb(country_label(c).capitalize(), weight="Bolder", color=COLOR[c["band"]])]}]},
+            *[tb(line, spacing="None") for line in class_lines(c)],
+            {"type": "FactSet", "spacing": "Small",
+             "facts": [{"title": k, "value": v} for k, v in country_facts(c, env)]}]})
+    body.append(tb(NEXT_ACTION, size="Small", spacing="Large"))
+    if ev["quality_line"]:
+        body.append(tb(ev["quality_line"], size="Small", isSubtle=True, spacing="Small"))
+    body.append(tb(FOOTER, size="Small", isSubtle=True, spacing="Small"))
     actions = [{"type": "Action.OpenUrl", "title": f"{n} dashboard", "url": f"{DASHBOARD}/{c['slug']}"}
                for n, c in shown if c["slug"]][:3]
     return {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard",
             "version": "1.4", "msteams": {"width": "Full"}, "body": body, "actions": actions}
 
 
-def email_text(storm, cyclone_name, issued, track_id, current, change_list, since=None, folder=""):
-    title, subtitle, _ = headline(storm, current)
-    lines = [title, subtitle, "", when_line(issued, track_id, current), "", "What changed:"]
-    lines += [f"  {TAG[k][0]:7} {t}" for k, _, t in change_list] or [
-        f"  No significant change since {since or 'the last alert'} (no Teams post)"]
-    for name, c in sorted(((n, c) for n, c in current.items() if c["rank"]), key=lambda kv: -kv[1]["band"]):
-        lines += ["", f"{name}: {BAND_LABEL[c['band']].capitalize()}"] + [f"  {k}: {v}" for k, v in country_facts(c)]
+def plain(text):
+    """a card's markdown link as email text: [name](url) -> name <url>"""
+    return re.sub(r"\[(.+?)\]\((.+?)\)", r"\1 <\2>", text)
+
+
+def email_text(ev, env, folder=""):
+    title, subtitle, _ = headline(ev["storm"], ev["current"], bool(ev["quality_warning"]))
+    when, win = when_lines(ev["issued"], ev["track_id"], ev["current"], ev["window"])
+    lines = [title, subtitle, "", when, win]
+    if ev["quality_warning"]:
+        lines += ["", "WARNING: " + ev["quality_warning"]]
+    lines += ["", "What changed:"]
+    lines += [f"  {TAG[k][0]:8} {t}" for k, _, t in ev["changes"]] or [
+        f"  No significant change since {ev['since'] or 'the last alert'} (no Teams post)"]
+    for name, c in ordered(ev["current"]):
+        lines += ["", f"{name}: {country_label(c).capitalize()}"]
+        lines += [f"  {line}" for line in class_lines(c)]
+        lines += [f"  {k}: {plain(v)}" for k, v in country_facts(c, env)]
         if c["slug"]:
             lines.append(f"  Dashboard: {DASHBOARD}/{c['slug']}")
-    lines += ["", f"Run {cyclone_name}" + (f", outputs in {folder}" if folder else ""), "", FOOTER]
+    lines += ["", NEXT_ACTION]
+    if ev["quality_line"]:
+        lines.append(ev["quality_line"])
+    lines += [f"Run {ev['cyclone_name']}" + (f", outputs in {folder}" if folder else ""), "", FOOTER]
     return "\n".join(lines)
 
 
@@ -354,62 +524,91 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
-def evaluate(folder, state, env, track_id=None):
-    """Everything about one run; does not send or change state. storm_state is what to save if delivered."""
+def evaluate(folder, state, env, track_id=None, track=None):
+    """Everything about one run; sends nothing and changes no state. storm_state is what to save once delivered."""
     storm, cyclone_name, issued = run_info(folder)
-    current = summarise(folder, publish_ids(env))
+    publish = publish_ids(env)
+    current = summarise(folder, publish)
     st = state.get(storm.lower(), {})
-    change_list, streak = changes(st.get("snapshot"), current, st.get("clear_streak", {}), env, storm)
+    previous, old_streak = released_only(st, publish)
+    change_list, streak = changes(previous, current, old_streak, env, storm)
+    qline, qwarn = quality(folder)
+    if qwarn:   # missing wind data shrinks the footprints: that is no evidence of a drop or a clearing
+        change_list = [ch for ch in change_list if ch[0] not in ("down", "lower", "outside")]
+        streak = old_streak
+    # incomplete hazard data is news in itself: a run without wind radii shows little or no exposure, and silence
+    # would read as all clear. Said when it starts and when it ends (and the first alert carries it anyway).
+    if qwarn and not st.get("quality_warned"):
+        change_list.insert(0, ("data", None, "Hazard data incomplete for this track: exposure may be understated"))
+    elif not qwarn and st.get("quality_warned") and previous is not None:
+        change_list.insert(0, ("data", None, "Hazard data complete again"))
     since = st.get("last_alert")
-    title, _, _ = headline(storm, current)
-    # every change is posted (an "eased" one too, when nothing is left affected); without a change, only when
-    # TEAMS_ONLY_ON_CHANGE=0 and something is affected
+    # every change is posted; without one, only when TEAMS_ONLY_ON_CHANGE=0 and something is exposed
     teams_due = bool(change_list) or (env.get("TEAMS_ONLY_ON_CHANGE", "1") != "1"
-                                      and any(c["rank"] for c in current.values()))
-    new_st = dict(st, clear_streak=streak, last_evaluated=cyclone_name)
+                                      and any(c["band"] for c in current.values()))
+    new_st = dict(st, clear_streak=streak, last_evaluated=cyclone_name, last_issued=issued.isoformat(),
+                  quality_warned=bool(qwarn))
+    # the baseline the next alert is compared with: moves only with a delivered change from complete data
+    if change_list and (previous is None or not qwarn):
+        new_st["snapshot"] = snapshot(current, previous, streak)
+    elif previous is not None:
+        new_st["snapshot"] = previous          # kept, filtered to the released countries
     if change_list:
-        new_st.update(snapshot=snapshot(current, st.get("snapshot"), streak), last_alert=f"track {track_id or cyclone_name}"
-                      f" ({issued:%d %b %H:%MZ})")
-    return {"storm": storm, "cyclone_name": cyclone_name, "issued": issued, "current": current,
-            "changes": change_list, "since": since, "title": title, "teams_due": teams_due,
-            "already": st.get("last_evaluated") == cyclone_name, "storm_state": new_st,
-            "card": card(storm, issued, track_id, current, change_list, since=since),
-            "text": email_text(storm, cyclone_name, issued, track_id, current, change_list, since, folder)}
+        new_st["last_alert"] = f"track {track_id or cyclone_name} ({issued:%d %b %H:%MZ})"
+    ev = {"storm": storm, "cyclone_name": cyclone_name, "issued": issued, "track_id": track_id,
+          "current": current, "changes": change_list, "since": since, "teams_due": teams_due,
+          "window": track_window(track) if track else None, "quality_line": qline, "quality_warning": qwarn,
+          "storm_state": new_st, "already": st.get("last_evaluated") == cyclone_name,
+          "superseded": bool(st.get("last_issued")) and issued.isoformat() < st["last_issued"]}
+    ev["title"] = headline(storm, current, bool(qwarn))[0]
+    ev["card"] = card(ev, env)
+    ev["text"] = email_text(ev, env, folder)
+    return ev
 
 
 def cmd_advise(folder, track_id, env):
     path = state_path(env)
     state = load_state(path)
-    ev = evaluate(folder, state, env, track_id)
+    ev = evaluate(folder, state, env, track_id, fetch_track(env, track_id=track_id))
+    key = ev["storm"].lower()
     if ev["already"]:
         print(f"alert for {ev['cyclone_name']} already handled (a repair upload), nothing sent")
         return 0
-    if not any(c["rank"] for c in ev["current"].values()) and not ev["changes"]:
-        print(f"{ev['cyclone_name']}: no exposure in the released countries, no alert")
-        state[ev["storm"].lower()] = ev["storm_state"]
-        save_state(path, state)
+    if ev["superseded"]:
+        print(f"alert for {ev['cyclone_name']} superseded by a newer run of TC {ev['storm']}, not sent")
         return 0
-    subject = ev["title"]
+    email_on = bool(notify_email.recipients(env))
     teams_on = bool(env.get("TEAMS_WEBHOOK_URL", "").strip())
-    delivered, teams_ok = False, not (ev["teams_due"] and teams_on)
-    if notify_email.recipients(env):
-        sent, how = notify_email.send(subject, ev["text"], env)
-        print(f"email '{subject}': {'sent via ' if sent else 'NOT sent: '}{how}")
-        delivered |= sent
-    if ev["teams_due"] and teams_on:
-        sent, how = notify_email.send_teams(subject, ev["text"], env, card=ev["card"])
-        print(f"teams '{subject}': {'sent via ' if sent else 'NOT sent: '}{how}")
-        delivered |= sent
-        teams_ok = sent
-    elif teams_on:
-        print("teams: no significant change since the last alert, not posted")
-    if not notify_email.recipients(env) and not teams_on:
+    if not email_on and not teams_on:
         print("NOT sent: neither NOTIFY_EMAIL nor TEAMS_WEBHOOK_URL is set")
         return 0
-    if delivered and teams_ok:        # a card that did not reach Teams is retried against the same baseline
-        state[ev["storm"].lower()] = ev["storm_state"]
+    exposed = any(c["band"] for c in ev["current"].values())
+    email_due = email_on and (exposed or bool(ev["changes"]) or bool(ev["quality_warning"]))
+    teams_due = teams_on and ev["teams_due"]
+    if not email_due and not teams_due:     # deliberately quiet: done, and the state moves on
+        print(f"{ev['cyclone_name']}: " + ("no significant change since the last alert, nothing due"
+                                           if exposed else "no exposure identified in the released countries"))
+        state[key] = ev["storm_state"]
         save_state(path, state)
-    return 0 if delivered else 1
+        return 0
+    email_ok = teams_ok = None
+    if email_due:
+        email_ok, how = notify_email.send(ev["title"], ev["text"], env)
+        print(f"email '{ev['title']}': {'sent via ' if email_ok else 'NOT sent: '}{how}")
+    if teams_due:
+        teams_ok, how = notify_email.send_teams(ev["title"], ev["text"], env, card=ev["card"])
+        print(f"teams '{ev['title']}': {'sent via ' if teams_ok else 'NOT sent: '}{how}")
+    elif teams_on:
+        print("teams: no significant change since the last alert, not posted")
+    # retry while the card (or, without one, the email) is undelivered; a failed email beside a posted card is
+    # not retried, or the card would be posted twice
+    if teams_ok is False or (teams_ok is None and email_ok is False):
+        return 1
+    if email_ok is False:
+        print("email failed but the Teams card was posted; the email is not retried")
+    state[key] = ev["storm_state"]
+    save_state(path, state)
+    return 0
 
 
 PREVIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>REF alert preview</title>
@@ -418,7 +617,7 @@ PREVIEW_HTML = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>REF al
 .run{display:flex;gap:24px;margin-bottom:40px;align-items:flex-start}.card{width:560px;background:#fff;
 border-radius:6px;box-shadow:0 1px 4px #0002;overflow:hidden}.meta{width:520px}pre{white-space:pre-wrap;
 font-size:12px;background:#fff;padding:12px;border-radius:6px}h2{font-size:16px;margin:0 0 6px}
-.silent{opacity:.55}.tag{font-weight:600}</style></head><body><h1>REF alert preview</h1><p>%INTRO%</p>%RUNS%
+.silent{opacity:.55}</style></head><body><h1>REF alert preview</h1><p>%INTRO%</p>%RUNS%
 <script>const hc=new AdaptiveCards.HostConfig({fontFamily:"Segoe UI, system-ui, sans-serif",containerStyles:{
 default:{backgroundColor:"#FFFFFF",foregroundColors:{default:{default:"#242424",subtle:"#616161"},attention:
 {default:"#C4314B"},warning:{default:"#835C00"},good:{default:"#237B4B"},accent:{default:"#5B5FC7"}}},
@@ -432,28 +631,28 @@ c.hostConfig=hc;c.parse(JSON.parse(s.textContent));document.getElementById(s.dat
 
 
 def cmd_preview(folders, out, env):
-    def when(f):
-        return run_info(f)[2]
-    folders = sorted(folders, key=when)
+    folders = sorted(folders, key=lambda f: run_info(f)[2])
     os.makedirs(out, exist_ok=True)
     state, runs = {}, []
     for i, f in enumerate(folders):
-        ev = evaluate(f, state, env)
-        has = any(c["rank"] for c in ev["current"].values())
-        posts = ev["teams_due"]
+        ev = evaluate(f, state, env, track=fetch_track(env, cyclone_name=run_info(f)[1]))
+        exposed = any(c["band"] for c in ev["current"].values())
         state[ev["storm"].lower()] = ev["storm_state"]
         base = os.path.join(out, ev["cyclone_name"])
         with open(base + ".card.json", "w") as fh:
             json.dump(ev["card"], fh, indent=2, ensure_ascii=False)
         with open(base + ".email.txt", "w") as fh:
             fh.write(ev["text"])
-        print(f"{ev['cyclone_name']}: Teams {'POST' if posts else 'silent'}; email {'yes' if has or ev['changes'] else 'no'}"
-              + "".join(f"\n    {TAG[k][0]:7} {t}" for k, _, t in ev["changes"]))
+        print(f"{ev['cyclone_name']}: Teams {'POST' if ev['teams_due'] else 'silent'}; "
+              f"email {'yes' if exposed or ev['changes'] or ev['quality_warning'] else 'no'}"
+              + (" ; QUALITY WARNING" if ev["quality_warning"] else "")
+              + "".join(f"\n    {TAG[k][0]:8} {t}" for k, _, t in ev["changes"]))
         cid = f"c{i}"
-        runs.append(f"<div class='run{'' if posts else ' silent'}'><div><h2>{html.escape(ev['cyclone_name'])} — Teams "
-                    f"{'posts this card' if posts else 'stays silent (email only)'}</h2><div class='card' id='{cid}'></div>"
-                    f"<script type='application/json' data-target='{cid}'>{html.escape(json.dumps(ev['card']), quote=False)}"
-                    f"</script></div><div class='meta'><h2>Email</h2><pre>{html.escape(ev['text'])}</pre></div></div>")
+        runs.append(f"<div class='run{'' if ev['teams_due'] else ' silent'}'><div><h2>{html.escape(ev['cyclone_name'])}"
+                    f" — Teams {'posts this card' if ev['teams_due'] else 'stays silent (email only)'}</h2>"
+                    f"<div class='card' id='{cid}'></div><script type='application/json' data-target='{cid}'>"
+                    f"{html.escape(json.dumps(ev['card']), quote=False)}</script></div><div class='meta'><h2>Email"
+                    f"</h2><pre>{html.escape(ev['text'])}</pre></div></div>")
     intro = (f"{len(folders)} runs replayed in time order against an empty state, with PUBLISH_COUNTRIES="
              f"{','.join(map(str, sorted(publish_ids(env))))}. Faded cards would not be posted to Teams. Nothing was sent.")
     with open(os.path.join(out, "preview.html"), "w") as fh:
@@ -463,10 +662,9 @@ def cmd_preview(folders, out, env):
 
 
 def cmd_teams_test(folder, env):
-    storm, cyclone_name, issued = run_info(folder)
-    current = summarise(folder, publish_ids(env))
-    c = card(storm, issued, None, current, [], test=True, since="(test)")
-    sent, how = notify_email.send_teams(f"Test: {cyclone_name}", "", env, card=c)
+    ev = evaluate(folder, {}, env, track=fetch_track(env, cyclone_name=run_info(folder)[1]))
+    ev["changes"], ev["since"] = [], "(test)"
+    sent, how = notify_email.send_teams(f"Test: {ev['cyclone_name']}", "", env, card=card(ev, env, test=True))
     print(f"teams test: {'sent via ' if sent else 'NOT sent: '}{how}")
     return 0 if sent else 1
 
