@@ -11,3 +11,6 @@ model_run_response.txt
 cyclone-latest.geojson
 affected_entries.tsv
 old_files_to_delete.txt
+.watch_done/
+.watch_pushfail/
+.watch_alerts.json

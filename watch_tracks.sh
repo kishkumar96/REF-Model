@@ -104,7 +104,15 @@ echo "$NEW" | while read -r id name issued; do
   pushfails=$(cat ".watch_pushfail/$id" 2>/dev/null || echo 0)
   if [ "$pushfails" -ge "$MAX_PUSH_TRIES" ]; then log "track $id ($name): upload failed $pushfails times, giving up (delete .watch_pushfail/$id to retry)"; continue; fi
   if [ -f "$dir/regional-summary.csv" ]; then FRESH=0; log "track $id ($name, issued $issued): unfinished, checking the upload"; else FRESH=1; log "track $id ($name, issued $issued): new"; fi
-  [ "$tries" = 0 ] && [ "$FRESH" = 1 ] && notify "New cyclone track: $name" "A new track $name (id $id, issued $issued) is available. REF is starting now; you will get another message when the run is on the dashboard." "Track id $id, issued $issued. REF is starting now. You will get another message when the run is on the dashboard." "🌀"
+  # NOTIFY_ON_START: email (default: the email list hears a run has started, the Teams channel only gets the impact
+  # card), all (Teams too), off
+  if [ "$tries" = 0 ] && [ "$FRESH" = 1 ] && [ "${NOTIFY_ON_START:-email}" != off ]; then
+    if [ "${NOTIFY_ON_START:-email}" = all ]; then
+      notify "New cyclone track: $name" "A new track $name (id $id, issued $issued) is available. REF is starting now; you will get another message when the run is on the dashboard." "Track id $id, issued $issued. REF is starting now." "🌀"
+    else
+      TEAMS_WEBHOOK_URL= notify "New cyclone track: $name" "A new track $name (id $id, issued $issued) is available. REF is starting now; you will get another message when the run is on the dashboard."
+    fi
+  fi
   if [ "$DRY" = 1 ]; then log "  dry run: would run REF.sh then push $dir"; continue; fi
 
   if [ -f "$dir/regional-summary.csv" ]; then
@@ -126,7 +134,15 @@ echo "$NEW" | while read -r id name issued; do
     touch ".watch_done/$id"      # every country is complete, or none is published for this storm
     rm -f ".watch_pushfail/$id"
     if echo "$OUT" | grep -qE "created|completing|added run"; then
-      notify "REF run uploaded: $name" "The REF run for $name (track $id) finished and is on the Pacific Disaster API. $(echo "$OUT" | grep -E 'model run .* created|completing|added run|created event' | tr '\n' ' ')" "The REF run for $name (track $id) is on the Pacific Disaster API." "✅"
+      # the impact alert (ref_alert.py): every run by email, a Teams card only when the picture changed. If it
+      # cannot deliver, or breaks, the plain message below goes out instead (it can also use the API mailer).
+      if ALERT="$(python3 -I ref_alert.py advise "$dir" --track-id "$id" 2>&1)"; then
+        echo "$ALERT" | while IFS= read -r l; do log "  $l"; done
+      else
+        echo "$ALERT" | while IFS= read -r l; do log "  $l"; done
+        log "  impact alert not delivered; sending the plain upload message"
+        notify "REF run uploaded: $name" "The REF run for $name (track $id) finished and is on the Pacific Disaster API. $(echo "$OUT" | grep -E 'model run .* created|completing|added run|created event' | tr '\n' ' ')" "The REF run for $name (track $id) is on the Pacific Disaster API." "✅"
+      fi
     elif echo "$OUT" | grep -q "affects no published country"; then
       log "  nothing to upload: the storm affects no published country"
     else

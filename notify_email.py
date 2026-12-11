@@ -107,22 +107,25 @@ def send(subject, body, env=None, smtp_factory=smtplib.SMTP):
         return False, (failure + "; " if failure else "") + f"relay {host} failed ({type(exc).__name__})"
 
 
-def send_teams(subject, body, env=None, opener=urllib.request.urlopen, icon=""):
-    """Post to Teams if TEAMS_WEBHOOK_URL is set. Returns (sent, how-or-why); never raises, never returns the URL."""
+def send_teams(subject, body, env=None, opener=urllib.request.urlopen, icon="", card=None):
+    """Post to Teams if TEAMS_WEBHOOK_URL is set. Returns (sent, how-or-why); never raises, never returns the URL.
+
+    `card` is a ready-made Adaptive Card (the attachment's `content`, as ref_alert.py builds it); without one the
+    subject and body are posted as two text blocks."""
     env = os.environ if env is None else env
     url = env.get("TEAMS_WEBHOOK_URL", "").strip()
     if not url:
         return False, "TEAMS_WEBHOOK_URL is not set"
     if not url.startswith("https://"):
         return False, "TEAMS_WEBHOOK_URL must start with https://"
-    card = {"type": "message", "attachments": [{
-        "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None,
-        "content": {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-                    "type": "AdaptiveCard", "version": "1.4",
-                    "body": [{"type": "TextBlock", "text": f"{icon + ' ' if icon else ''}[REF pipeline] {subject}", "weight": "Bolder",
-                              "size": "Medium", "wrap": True},
-                             {"type": "TextBlock", "text": body.replace("\n", "\n\n")[:20000], "wrap": True}]}}]}
-    req = urllib.request.Request(url, data=json.dumps(card).encode(), method="POST",
+    content = card or {"$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                       "type": "AdaptiveCard", "version": "1.4",
+                       "body": [{"type": "TextBlock", "text": f"{icon + ' ' if icon else ''}[REF pipeline] {subject}",
+                                 "weight": "Bolder", "size": "Medium", "wrap": True},
+                                {"type": "TextBlock", "text": body.replace("\n", "\n\n")[:20000], "wrap": True}]}
+    message = {"type": "message", "attachments": [{
+        "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": content}]}
+    req = urllib.request.Request(url, data=json.dumps(message).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
     try:
         with opener(req, timeout=30) as resp:
