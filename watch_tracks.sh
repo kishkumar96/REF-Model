@@ -181,8 +181,10 @@ echo "$NEW" | while read -r id name issued; do
   else
     pushfails=$((pushfails + 1)); echo "$pushfails" > ".watch_pushfail/$id"
     log "  push failed (attempt $pushfails/$MAX_PUSH_TRIES); it is retried at the next check, and finishes what was left undone"
-    if [ "$pushfails" = 1 ] || [ "$pushfails" -ge "$MAX_PUSH_TRIES" ]; then
-      notify "REF upload FAILED: $name" "The REF run for $name (track $id) finished but the upload did not complete (attempt $pushfails of $MAX_PUSH_TRIES; token expired?). Outputs are in $dir. It is retried automatically; see watch.log." "The REF run for $name (track $id) finished but the upload did not complete (attempt $pushfails of $MAX_PUSH_TRIES). It is retried automatically." "⚠️"
+    if [ "$pushfails" -ge "$MAX_PUSH_TRIES" ]; then
+      notify "REF upload GAVE UP: $name" "The REF run for $name (track $id) finished but the upload failed $pushfails times and will not be retried. Outputs are in $dir. See watch.log; delete .watch_pushfail/$id to retry." "The REF run for $name (track $id) finished but the upload failed $pushfails times and will not be retried. Someone needs to look at the watcher on the server." "❌"
+    elif [ "$pushfails" = 1 ]; then
+      notify "REF upload FAILED: $name" "The REF run for $name (track $id) finished but the upload did not complete (attempt 1 of $MAX_PUSH_TRIES; token expired?). Outputs are in $dir. It is retried at each check; see watch.log." "The REF run for $name (track $id) finished but the upload did not complete (attempt 1 of $MAX_PUSH_TRIES). It is retried automatically." "⚠️"
     fi
   fi
   rm -f ".watch_failed/$id"

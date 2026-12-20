@@ -338,7 +338,9 @@ class TeamsCardIsPostedAsGiven(unittest.TestCase):
         card = {"type": "AdaptiveCard", "version": "1.4", "body": [{"type": "TextBlock", "text": "hi"}]}
         sent, _ = notify_email.send_teams("s", "b", {"TEAMS_WEBHOOK_URL": "https://example.invalid/x"}, opener, card=card)
         self.assertTrue(sent)
-        self.assertEqual(seen["body"]["attachments"][0]["content"], card)
+        # posted as given, plus the text Teams shows where it cannot draw a card (pop-ups, the missed-activity email)
+        self.assertEqual(seen["body"]["attachments"][0]["content"], {"fallbackText": "[REF pipeline] s", **card})
+        self.assertNotIn("fallbackText", card)
 
 
 class Dashboard(Base):

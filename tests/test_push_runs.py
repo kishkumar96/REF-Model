@@ -248,6 +248,24 @@ class ThreeCountryTests(unittest.TestCase):
         ck_event = next(e for e in api.events if e["country"] == 3)
         self.assertEqual(len(ck_event["model_runs"]), 2)
 
+    def test_a_storm_that_exposes_no_one_uploads_nothing_and_is_not_a_failure(self):
+        empty = write_run_folder(self.tmp.name, "2026122006", {})       # header-only CSVs (a weak depression)
+        api = FakeApi(["2026122006"])
+        rc, out = api.push([empty])
+        self.assertEqual(rc, 0)
+        self.assertEqual(api.writes, [])
+        self.assertIn("no published country", out)
+
+    def test_rows_that_are_all_of_unknown_countries_are_a_failure(self):
+        odd = write_run_folder(self.tmp.name, "2026122012", {})
+        with open(os.path.join(odd, "regional-summary.csv"), "a", encoding="utf-8") as f:
+            f.write("Atlantis,R9\n")
+        api = FakeApi(["2026122012"])
+        rc, out = api.push([odd])
+        self.assertEqual(rc, 1)
+        self.assertEqual(api.writes, [])
+        self.assertIn("no recognisable country", out)
+
     def test_an_unreadable_summary_is_a_failure_not_a_silent_skip(self):
         os.remove(os.path.join(self.folder, "regional-summary.csv"))
         rc, out = self.api.push([self.folder])

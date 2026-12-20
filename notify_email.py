@@ -123,6 +123,9 @@ def send_teams(subject, body, env=None, opener=urllib.request.urlopen, icon="", 
                        "body": [{"type": "TextBlock", "text": f"{icon + ' ' if icon else ''}[REF pipeline] {subject}",
                                  "weight": "Bolder", "size": "Medium", "wrap": True},
                                 {"type": "TextBlock", "text": body.replace("\n", "\n\n")[:20000], "wrap": True}]}
+    # Where Teams cannot draw the card (phone and desktop pop-ups, the missed-activity email) it shows this text
+    # instead of "Card - access it on https://go.skype.com/cards.unsupported"
+    content = {"fallbackText": f"{icon + ' ' if icon else ''}[REF pipeline] {subject}", **content}
     message = {"type": "message", "attachments": [{
         "contentType": "application/vnd.microsoft.card.adaptive", "contentUrl": None, "content": content}]}
     req = urllib.request.Request(url, data=json.dumps(message).encode(), method="POST",

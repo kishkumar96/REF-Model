@@ -83,7 +83,8 @@ def country_id(name):
 
 
 def folder_countries(folder):
-    """{country id: number of rows} for the countries in the run's regional-summary.csv"""
+    """{country id: number of rows} for the countries in the run's regional-summary.csv, or None when the file
+    cannot be read. A storm that exposes no one gives a file with only its header: {} and no error."""
     counts = {}
     try:
         with open(f"{folder}/regional-summary.csv", encoding="utf-8-sig") as f:
@@ -91,10 +92,11 @@ def folder_countries(folder):
                 cid = country_id(row.get("Country", ""))
                 if cid:
                     counts[cid] = counts.get(cid, 0) + 1
-                elif row.get("Country"):
-                    print(f"   (country '{row['Country']}' is not on the API's country list, ignored)")
+                else:
+                    print(f"   (country '{row.get('Country') or ''}' is not on the API's country list, ignored)")
+                    counts[None] = counts.get(None, 0) + 1
     except OSError:
-        pass
+        return None
     return counts
 
 
@@ -266,14 +268,16 @@ def process_folder(folder, tracks, existing):
     stamp, cyc = name.split("_", 1)
     base_run = f"Rapid Exposure Forecast - TC {cyc} {stamp}"
     counts = folder_countries(folder)
-    targets = [c for c in PUBLISH if counts.get(c)]
-    withheld = ", ".join(f"{NAME_BY_ID.get(c, c)} ({n} rows)" for c, n in sorted(counts.items()) if c not in targets)
     missing = [f for f, _, _ in FILES if not os.path.isfile(f"{folder}/{f}")]
     if missing and not link_only:
         print(f"{base}: missing {missing}, skipped"); FAILS.append(f"{base} missing files"); return
-    if not counts:
-        print(f"{base}: regional-summary.csv has no recognisable country rows, nothing uploaded")
+    if counts is None or (counts and set(counts) == {None}):
+        # unreadable, or rows but none with a known country: a fault to look at, not a storm that missed everyone
+        print(f"{base}: regional-summary.csv is unreadable or has rows with no recognisable country, nothing uploaded")
         FAILS.append(f"{base} no countries"); return
+    counts.pop(None, None)                                   # the odd unknown row is reported above and ignored
+    targets = [c for c in PUBLISH if counts.get(c)]
+    withheld = ", ".join(f"{NAME_BY_ID.get(c, c)} ({n} rows)" for c, n in sorted(counts.items()) if c not in targets)
     if not targets:
         print(f"{base}: the storm affects no published country, nothing to upload"
               + (f" (withheld: {withheld})" if withheld else ""))
