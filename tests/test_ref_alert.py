@@ -166,6 +166,40 @@ class Wording(Base):
         self.assertIn("window not available", ref_alert.evaluate(self.run_folder(CK_STORM), {}, self.env)["text"])
 
 
+class ReviewFixes(Base):
+    def test_an_unknown_wind_class_is_flagged_not_called_gale_force(self):
+        ev = ref_alert.evaluate(self.run_folder([exp("Cook Islands", "Extreme Winds", 120, kt=0)]), {}, self.env)
+        blob = json.dumps(ev["card"], ensure_ascii=False) + ev["text"]
+        self.assertNotIn("gale-force", blob)
+        self.assertIn("unrecognised wind class (\u201cExtreme Winds\u201d)", blob)
+        self.assertIn("does not recognise (Extreme Winds)", ev["quality_warning"])
+        self.assertTrue(ev["teams_due"])                # still counted as exposure: never silently dropped
+        self.assertNotIn("hazard data incomplete", ev["title"])
+
+    def test_a_known_class_raises_no_class_warning(self):
+        ev = ref_alert.evaluate(self.run_folder(CK_STORM), {}, self.env)
+        self.assertIsNone(ev["quality_warning"])
+
+    def test_the_email_says_no_teams_post_only_when_there_is_none(self):
+        state = {}
+        ev = ref_alert.evaluate(self.run_folder(CK_STORM), state, self.env)
+        state["xavier"] = ev["storm_state"]
+        quiet = ref_alert.evaluate(self.run_folder(CK_STORM), state, self.env)
+        self.assertIn("(no Teams post)", quiet["text"])
+        every = ref_alert.evaluate(self.run_folder(CK_STORM), state, dict(self.env, TEAMS_ONLY_ON_CHANGE="0"))
+        self.assertTrue(every["teams_due"])
+        self.assertIn("No significant change", every["text"])
+        self.assertNotIn("no Teams post", every["text"])
+
+    def test_the_subtitle_reads_as_people_in_the_radius_of_maximum_winds(self):
+        ev = ref_alert.evaluate(self.run_folder([exp("Cook Islands", "Radius of Maximum Winds", 70, kt=50),
+                                                 exp("Cook Islands", "Gale Winds", 1, region="Aitu")]), {}, self.env)
+        subtitle = ref_alert.headline("Xavier", ev["current"])[1]
+        self.assertEqual(subtitle, "Cook Islands: 70 people in the radius of maximum winds; "
+                                   "1 person in gale-force winds.")
+        self.assertNotIn("winds winds", subtitle)
+
+
 class WarningLinks(Base):
     def test_off_by_default(self):
         ev = ref_alert.evaluate(self.run_folder(CK_STORM), {}, self.env)
