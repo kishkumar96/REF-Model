@@ -7,6 +7,10 @@
 # A track is "new" if it was issued in the last MAX_AGE_H hours (default 48) and the server has
 # no model run named "Rapid Exposure Forecast - TC <name> <stamp>" yet. The server is the record,
 # so there is no state file. A track whose run keeps failing is retried MAX_TRIES times, then left.
+# The retries wait RETRY_WAIT_MIN minutes after each failure (default "30 120": the 2nd try 30 min after
+# the 1st, the 3rd 2 h after the 2nd), so a short RiskScape outage does not use them all up. A failed
+# track is not retried once a newer track of the same storm exists, and its last failure then goes by
+# email only, not to Teams: the newer run replaces it.
 #
 # .env needs API_KEY (RiskScape) and either
 #   PARTNER_USERNAME + PARTNER_PASSWORD   (a fresh token is fetched every check; best, tokens expire in 2 days)
@@ -33,6 +37,7 @@ BASE=https://pacific-disaster-api.spc.int/partner_api
 P=$BASE/v1
 MAX_AGE_H="${MAX_AGE_H:-48}"
 MAX_TRIES="${MAX_TRIES:-3}"
+RETRY_WAIT_MIN="${RETRY_WAIT_MIN:-30 120}"   # minutes to wait after the 1st, 2nd, ... failure (the last value repeats)
 MAX_PUSH_TRIES="${MAX_PUSH_TRIES:-12}"   # failed uploads are retried every check, for about 3 hours
 export PATH="/usr/bin:$PATH"
 MAX_ALERT_TRIES="${MAX_ALERT_TRIES:-12}"   # an undelivered impact alert is retried every check, for about 3 hours
@@ -99,7 +104,15 @@ if [ "$DRY" = 0 ]; then
   done
 fi
 
-# new tracks, oldest first: "<id> <cyclone_name> <issued_time>"
+# retry_wait <failures>: minutes to wait before the next try, from RETRY_WAIT_MIN
+retry_wait() {
+  local w last=0 i=0
+  for w in $RETRY_WAIT_MIN; do i=$((i + 1)); last=$w; [ "$i" -ge "$1" ] && break; done
+  echo "$last"
+}
+
+# new tracks, oldest first: "<id> <cyclone_name> <issued_time> <superseded>", superseded = 1 when the API
+# has a later-issued track of the same storm (the part of the name after the stamp)
 NEW=$(python3 -I - "$MAX_AGE_H" "$P" "${OUTPUT_DIR:-outputs}" <<'PY'
 import json, subprocess, sys
 from datetime import datetime, timezone, timedelta
@@ -110,6 +123,12 @@ tracks = tracks.get("results", tracks) if isinstance(tracks, dict) else tracks
 runs = {r["name"] for r in get(f"{P}/model_run/?format=json")}
 import os
 now = datetime.now(timezone.utc)
+latest = {}   # storm -> its last issue time
+for t in tracks:
+    if not t.get("issued_time") or "_" not in t["cyclone_name"]: continue
+    cyc = t["cyclone_name"].partition("_")[2]
+    issued = datetime.fromisoformat(t["issued_time"].replace("Z", "+00:00"))
+    latest[cyc] = max(latest.get(cyc, issued), issued)
 for t in sorted(tracks, key=lambda t: t["id"]):
     if not t.get("issued_time") or "_" not in t["cyclone_name"]: continue
     issued = datetime.fromisoformat(t["issued_time"].replace("Z", "+00:00"))
@@ -124,15 +143,28 @@ for t in sorted(tracks, key=lambda t: t["id"]):
     has_outputs = os.path.exists(f"{out_dir}/{t['cyclone_name']}_{issued.strftime('%Y%m%dT%H%M%SZ')}/regional-summary.csv")
     # Runs but no outputs here: it was handled before this check existed and there is nothing to repair from
     if has_run and not has_outputs: continue
-    print(t["id"], t["cyclone_name"], t["issued_time"])
+    print(t["id"], t["cyclone_name"], t["issued_time"], int(latest[cyc] > issued))
 PY
 ) || { log "could not read the track list, will try again next time"; exit 1; }
 
 if [ -z "$NEW" ]; then log "no new tracks"; exit 0; fi
 
-echo "$NEW" | while read -r id name issued; do
+echo "$NEW" | while read -r id name issued superseded; do
   tries=$(cat ".watch_failed/$id" 2>/dev/null || echo 0)
   if [ "$tries" -ge "$MAX_TRIES" ]; then log "track $id ($name): failed $tries times, giving up (delete .watch_failed/$id to retry)"; continue; fi
+  if [ "$tries" -gt 0 ] && [ "$superseded" = 1 ]; then
+    # a newer track of this storm replaces it: stop retrying, and tell email only (the newer run is what counts)
+    log "track $id ($name): failed $tries times and a newer track of this storm exists, not retried"
+    [ "$DRY" = 1 ] && continue
+    echo "$MAX_TRIES" > ".watch_failed/$id"
+    TEAMS_WEBHOOK_URL= notify "REF run skipped: $name" "The REF run for track $name (id $id) failed $tries times and was not retried, because a newer track of the same storm is available. See watch.log on the server."
+    continue
+  fi
+  if [ "$tries" -gt 0 ]; then
+    wait_min=$(retry_wait "$tries")
+    age_min=$(( ($(date +%s) - $(stat -c %Y ".watch_failed/$id")) / 60 ))
+    if [ "$age_min" -lt "$wait_min" ]; then log "track $id ($name): failed $tries times, next try in $((wait_min - age_min)) min"; continue; fi
+  fi
   dir="${OUTPUT_DIR:-outputs}/${name}_$(date -u -d "$issued" +%Y%m%dT%H%M%SZ)"
   pushfails=$(cat ".watch_pushfail/$id" 2>/dev/null || echo 0)
   if [ "$pushfails" -ge "$MAX_PUSH_TRIES" ]; then log "track $id ($name): upload failed $pushfails times, giving up (delete .watch_pushfail/$id to retry)"; continue; fi
@@ -156,7 +188,11 @@ echo "$NEW" | while read -r id name issued; do
   if [ ! -f "$dir/regional-summary.csv" ]; then
     echo $((tries + 1)) > ".watch_failed/$id"
     log "  REF run failed or produced no outputs (attempt $((tries + 1))/$MAX_TRIES)"
-    [ $((tries + 1)) -ge "$MAX_TRIES" ] && notify "REF run FAILED: $name" "The REF run for track $name (id $id) failed $MAX_TRIES times and will not be retried. See watch.log on the server. Delete .watch_failed/$id to retry." "The REF run for $name (track $id) failed $MAX_TRIES times and will not be retried. Someone needs to look at the watcher on the server." "❌"
+    if [ $((tries + 1)) -ge "$MAX_TRIES" ] && [ "$superseded" = 1 ]; then
+      TEAMS_WEBHOOK_URL= notify "REF run FAILED: $name" "The REF run for track $name (id $id) failed $MAX_TRIES times and will not be retried. A newer track of the same storm is available. See watch.log on the server. Delete .watch_failed/$id to retry."
+    elif [ $((tries + 1)) -ge "$MAX_TRIES" ]; then notify "REF run FAILED: $name" "The REF run for track $name (id $id) failed $MAX_TRIES times and will not be retried. See watch.log on the server. Delete .watch_failed/$id to retry." "The REF run for $name (track $id) failed $MAX_TRIES times and will not be retried. Someone needs to look at the watcher on the server." "❌"
+    else log "  next try in $(retry_wait $((tries + 1))) min at the earliest"
+    fi
     continue
   fi
   if [ "$CAN_PUSH" = 0 ]; then log "  outputs saved in $dir, not uploaded (no Pacific login)"; continue; fi
