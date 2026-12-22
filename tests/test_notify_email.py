@@ -187,15 +187,15 @@ class MainRoutingTests(unittest.TestCase):
         rc, mail, teams = self.run_main(["Upload failed", "full body with /server/path", "short chat text", "WARN"])
         self.assertEqual(rc, 0)
         mail.assert_called_once_with("Upload failed", "full body with /server/path")
-        teams.assert_called_once_with("Upload failed", "short chat text", icon="WARN")
+        teams.assert_called_once_with("Upload failed", "short chat text", icon="WARN", title="")
 
     def test_teams_falls_back_to_the_full_body_when_no_chat_text_is_given(self):
         for argv in (["S", "full body"], ["S", "full body", "", ""]):
             _, mail, teams = self.run_main(argv)
-            teams.assert_called_once_with("S", "full body", icon="")
+            teams.assert_called_once_with("S", "full body", icon="", title="")
 
     def test_wrong_argument_count_prints_usage_and_sends_nothing(self):
-        for argv in ([], ["only subject"], ["a", "b", "c", "d", "e"]):
+        for argv in ([], ["only subject"], ["a", "b", "c", "d", "e", "f"]):
             rc, mail, teams = self.run_main(argv)
             self.assertEqual(rc, 2)
             mail.assert_not_called()
@@ -212,6 +212,20 @@ class MainRoutingTests(unittest.TestCase):
         notify_email.send_teams("Upload failed", "b", {"TEAMS_WEBHOOK_URL": TEAMS_URL}, op, icon="X")
         title = json.loads(op.requests[0].data)["attachments"][0]["content"]["body"][0]["text"]
         self.assertEqual(title, "X [REF pipeline] Upload failed")
+
+    def test_a_chat_title_replaces_the_pipeline_title_on_the_card_and_in_the_fallback(self):
+        op = FakeOpener()
+        notify_email.send_teams("REF run FAILED: x", "b", {"TEAMS_WEBHOOK_URL": TEAMS_URL}, op, icon="X",
+                                title="TC Zita: forecast did not run")
+        content = json.loads(op.requests[0].data)["attachments"][0]["content"]
+        self.assertEqual(content["body"][0]["text"], "X TC Zita: forecast did not run")
+        self.assertEqual(content["fallbackText"], "X TC Zita: forecast did not run")
+
+    def test_the_chat_title_argument_reaches_teams_but_not_the_email(self):
+        rc, mail, teams = self.run_main(["Subj", "body", "chat", "X", "Readable title"])
+        self.assertEqual(rc, 0)
+        mail.assert_called_once_with("Subj", "body")
+        teams.assert_called_once_with("Subj", "chat", icon="X", title="Readable title")
 
 
 if __name__ == "__main__":
